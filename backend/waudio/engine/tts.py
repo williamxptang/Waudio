@@ -5,13 +5,17 @@ the same loudness. Nothing here calls a model library itself.
 Not thread-safe, like Engine: load, speak and unload run on the reader's own worker thread. TtsEngine
 runs in a model worker process (worker/__main__.py); the reader uses worker/remote.py's RemoteTts.
 """
+import logging
 import re
+import time
 from pathlib import Path
 
 import numpy as np
 
 from . import breeze, persona
 from .models import tts_runner
+
+log = logging.getLogger("waudio")
 
 LEVEL_DB = -16.0    # average loudness of every spoken piece (the player's 50 % volume)
 PEAK_DB = -1.0      # and its loudest moment at most this
@@ -46,6 +50,55 @@ PERSONA_PRESETS = [  # the Persona box's dropdown; personas.json in the voices f
 # There are no child voices. A persona (a way of speaking) suits every age; a mood says which ages it suits.
 AGES = ("Young", "Adult", "Old")
 DEFAULT_AGE = "Adult"
+STALL_FRAMES = (40, 4, 2048)  # Qwen (12.5 frames a second): a read that reaches 40 + 4 per character has stalled
+                              # (slow Chinese runs ~3 per character), never past mlx-audio's own 2048 frames
+STALL_TEMPERATURE = 0.5       # a stalled read is made again this calm (or the owner's, if calmer), with the next seed
+STALL_RETRIES = 4             # a stalled read is made again at most this often ...
+STALL_BUDGET = (4, 120, 10)   # ... and only while the retries so far took under 4x the first read (at least 10 s: a short
+                              # read's jitter is no budget) and under 120 s in all: a bad line keeps the reader silent
+                              # at most about 5x a read, never minutes more
+LATIN_DIGIT = 3               # a digit of Latin text takes about this many characters' time to say ("2026": five syllables)
+SPELLED = 2                   # a letter of an acronym or letter run ("USB", "A B C") takes this many characters' time
+SYMBOL = 4                    # a symbol said as a word ("%": "percent") takes this many characters' time
+CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u9fff\uf900-\ufaff\uac00-\ud7af]")  # a digit in these reads one sound each
+LETTER_RE = re.compile(r"[^\W\d_]")
+SPELLED_RE = re.compile(r"(?:[A-Z][ .]?){2,}")  # two or more capitals in a row
+SYMBOLS = frozenset("%&$\u00b0#@+=/\\\u2192~\u20ac\u00a3\u00a5")
+
+
+def _digit_weight(text, start, end):
+    """Characters' time per digit of the digit run text[start:end]: the nearest letter before it (else after it)
+    says whether it is read in a CJK context (one sound each) or a Latin one (LATIN_DIGIT)."""
+    before = LETTER_RE.findall(text[:start])
+    after = LETTER_RE.search(text[end:])
+    near = before[-1] if before else (after.group() if after else "")
+    return 1 if near and CJK_RE.match(near) else LATIN_DIGIT
+
+
+def stall_frames(text):
+    """The frames after which a read of text has stalled: 40 + 4 per spoken character, counted per character
+    class: a digit run by the context it sits in (CJK letters beside it: one each; Latin: LATIN_DIGIT, even when
+    the line has CJK elsewhere), letters of an acronym SPELLED each, a symbol said as a word SYMBOL; at most
+    STALL_FRAMES' last."""
+    spoken = len(text)
+    for m in re.finditer(r"\d+", text):
+        spoken += (m.end() - m.start()) * (_digit_weight(text, m.start(), m.end()) - 1)
+    spoken += sum(sum(c.isupper() and c.isascii() for c in m.group()) for m in SPELLED_RE.finditer(text)) * (SPELLED - 1)
+    spoken += sum(c in SYMBOLS for c in text) * (SYMBOL - 1)
+    return min(STALL_FRAMES[2], STALL_FRAMES[0] + STALL_FRAMES[1] * spoken)
+
+
+def stalled(results, frames, sample_rate):
+    """Did a read run into its ceiling without drawing the stop token? mlx-audio's GenerationResult.token_count
+    is the tokens drawn before the stop token, so a segment (it splits the text on newlines, each with its own
+    ceiling) that has token_count >= frames never drew it. Only a result without that field falls back to the
+    audio's length (frames' worth of it)."""
+    counts = [getattr(r, "token_count", None) for r in results]
+    if counts and all(c is not None for c in counts):
+        return any(c >= frames for c in counts)
+    return sum(len(r.audio) for r in results) / sample_rate * 12.5 >= frames - 1
+
+
 READ_SEED = 1234    # same_take: the same text reads the same way each time
 BUILTIN = "builtin:"  # a persona model's own voice, e.g. "builtin:serena" (never a preset name: no ":")
 BUILTIN_LABELS = {  # Qwen's descriptions; the language is the one it speaks natively
@@ -92,6 +145,48 @@ def gain_for(audio, floor=1e-3):
     a = np.nan_to_num(np.asarray(audio, dtype=np.float32), nan=0.0, posinf=0.0, neginf=0.0)
     rms = float(np.sqrt(np.mean(a ** 2))) if a.size else 0.0
     return 10 ** (LEVEL_DB / 20) / rms if rms >= floor else None
+
+
+class SteadyGain:
+    """One gain per voice for streamed speech, wherever it is made (this Mac's Breeze, or the model server's through
+    the hub): a sentence can't be measured before it plays, so the voice's usual loudness is brought to LEVEL_DB (the
+    median gain of its last GAIN_SENTENCES sentences, so one odd sentence doesn't move the next; for its first
+    sentence, the first chunk of clear speech, at most FIRST_GAIN_MAX), and a sentence spoken softer or louder stays
+    so. Chunks before the gain is known wait for it; a sentence that never gets that loud is levelled whole at its end
+    and doesn't count toward the voice's gain, nor does a stopped one (its first words alone, e.g. a soft start, are
+    not the voice's loudness). Peaks are rounded off per chunk. At most VOICES voices are kept (the oldest goes)."""
+    VOICES = 64
+
+    def __init__(self):
+        self.gains = {}  # a voice's key -> the gains its last streamed sentences needed
+
+    def clear(self):
+        self.gains = {}
+
+    def sentence(self, key, on_chunk):
+        """-> (each(chunk): a chunk as it is made, end(stopped): after the sentence's last chunk)."""
+        recent = self.gains.get(key) or []
+        gain, waiting, heard = [float(np.median(recent)) if recent else None], [], []
+
+        def each(chunk):
+            heard.append(chunk)
+            if gain[0] is None:
+                waiting.append(chunk)
+                if (first := gain_for(chunk, SPEECH_RMS)) is None:
+                    return
+                gain[0] = min(first, FIRST_GAIN_MAX)
+                chunk, waiting[:] = np.concatenate(waiting), []
+            on_chunk(soft_limit(np.nan_to_num(chunk) * gain[0]))
+
+        def end(stopped=False):
+            if not stopped and heard and (whole := gain_for(np.concatenate(heard), SPEECH_RMS)) is not None:
+                self.gains.pop(key, None)  # (a hush doesn't count) newest last: the oldest voice goes first
+                self.gains[key] = (recent + [whole])[-GAIN_SENTENCES:]
+                while len(self.gains) > self.VOICES:
+                    self.gains.pop(next(iter(self.gains)))
+            if waiting and not stopped:
+                on_chunk(level(np.concatenate(waiting)))  # never clear speech: levelled whole
+        return each, end
 
 
 def stretch(audio, speed, sr):
@@ -512,8 +607,8 @@ def _slug(text):
 
 def voice_info(name, label, folder):
     """A voice's tags for the API and Settings: voice_tags(label) and, for a tagged voice, its race (the
-    voice name's prefix, "high-elf[Lhirena]" -> "high-elf"; no prefix: "human"), its accent (the label's
-    group, unless that group only names the race: "[High Elf]" is no accent) and its age (voice_age).
+    voice name's prefix, "tin-robot[Cal]" -> "tin-robot"; no prefix: "human"), its accent (the label's
+    group, unless that group only names the race: "[Tin Robot]" is no accent) and its age (voice_age).
     A voice without tags (a recording, a built-in voice) -> {}."""
     import re
     tags = voice_tags(label)
@@ -563,6 +658,7 @@ def configured_voice(cfg, name=None):
 class TtsEngine:
     def __init__(self, cfg):
         self.cfg = cfg  # the [read] table of config.toml, shared with the app (changes apply live)
+        self.sampling = {}  # the owner's options for this model (temperature, top_p, top_k): its reading only
         self.model = None
         self.runner = None  # the voice-model runner module the model was loaded with (engine/models)
         self.loaded_model = None
@@ -570,7 +666,7 @@ class TtsEngine:
         self.is_breeze = False  # the loaded model is Breeze (breeze.py)
         self.layers = None  # its two sets of layers: copied voices / built-in voices (the runner's Layers)
         self.fingerprints = {}  # (wav, size, mtime) -> its voice fingerprint, for blends and persona models
-        self.gains = {}  # (voice clip, persona) -> the gains its last streamed sentences needed (_stream)
+        self.steady = SteadyGain()  # (voice clip, persona) -> its streamed sentences' gain (_stream)
 
     @property
     def loaded(self):
@@ -609,7 +705,7 @@ class TtsEngine:
             self.takes_persona = self.is_breeze = False
             self.layers = None
             self.fingerprints = {}
-            self.gains = {}
+            self.steady.clear()
             runner.clear_cache()
 
     @property
@@ -647,12 +743,12 @@ class TtsEngine:
             if on_chunk and self.streams and abs(speed - 1.0) < 0.01 and not moody:  # a mood: made whole, for its pace
                 return self._stream(model, text, wav, ref_text, how, should_stop, seed, on_chunk)
             parts = breeze.speak(model, text, wav, ref_text, how or "", self.cfg.get("voices_dir", ""), self.loaded_model, should_stop, seed,
-                                 chunk_s=self.cfg.get("stream_chunk_s", breeze.STREAM_S), mood=moody)
+                                 chunk_s=self.cfg.get("stream_chunk_s", breeze.STREAM_S), mood=moody, sampling=self.sampling)
             return self._finish(parts, speed * (mood_pace(text, parts, self.sample_rate) if moody else 1.0))
         if wav.startswith(BUILTIN) and layers:  # the model's own voice, with CustomVoice's own layers
             layers.use("builtin")
             swapped = {}
-            pieces = lambda: model.generate(text=text, voice=wav[len(BUILTIN):], instruct=how, lang_code=lang)
+            pieces = lambda opts: model.generate(text=text, voice=wav[len(BUILTIN):], instruct=how, lang_code=lang, **opts)
         elif self.takes_persona:  # the voice's fingerprint goes where the built-in speaker would, + its persona
             if layers:
                 layers.use("copied")
@@ -661,52 +757,73 @@ class TtsEngine:
             prepare = model._prepare_generation_inputs
             swapped = {"extract_speaker_embedding": lambda audio, sr=24000: mixed,
                        "_prepare_generation_inputs": lambda *a, **k: prepare(*a, **{**k, "ref_audio": np.zeros(1, np.float32)})}
-            pieces = lambda: model.generate(text=text, voice=speaker, instruct=how, lang_code=lang)
+            pieces = lambda opts: model.generate(text=text, voice=speaker, instruct=how, lang_code=lang, **opts)
         else:
             swapped = {}
             if blend:  # the model takes the speaker from this mix instead of the one recording
                 mixed = self.blend_fingerprint(model, runner, blend)
                 swapped = {"extract_speaker_embedding": lambda audio, sr=24000: mixed}
-            pieces = lambda: model.generate(text=text, ref_audio=wav, ref_text=ref_text, lang_code=lang)
+            pieces = lambda opts: model.generate(text=text, ref_audio=wav, ref_text=ref_text, lang_code=lang, **opts)
+        frames = stall_frames(text)
+
+        def read(opts, seed=seed):
+            if seed is not None:
+                runner.seed(seed)
+            got, results = [], []
+            for r in pieces(opts):
+                results.append(r)
+                got.append(np.array(r.audio, dtype=np.float32))
+                if should_stop():
+                    return None
+            return got, stalled(results, frames, self.sample_rate)
         try:
             for name, f in swapped.items():
                 setattr(model, name, f)
-            if seed is not None:
-                runner.seed(seed)
-            for r in pieces():
-                parts.append(np.array(r.audio, dtype=np.float32))
+            began = time.monotonic()
+            first = read({**self.sampling, "max_tokens": frames})
+            if first is None:
+                return np.zeros(0, np.float32)
+            parts, ran_on = first
+            took = time.monotonic() - began
+            owner = self.sampling.get("temperature")
+            if ran_on and owner is not None and owner <= 0:  # greedy: the seed changes nothing, a retry repeats the read
+                log.error(f"Qwen: a read ran on to {frames} frames at temperature {owner:g} (greedy: reading it again would "
+                          f"give the same); the line is cut")
+                ran_on = False
+            calm = min(STALL_TEMPERATURE, owner if owner is not None else STALL_TEMPERATURE)
+            retried = time.monotonic()
+            for again in range(1, STALL_RETRIES + 1):
+                if not ran_on:
+                    break
                 if should_stop():
                     return np.zeros(0, np.float32)
+                spent = time.monotonic() - retried
+                if spent >= min(max(STALL_BUDGET[0] * took, STALL_BUDGET[2]), STALL_BUDGET[1]):
+                    log.error(f"Qwen: a read ran on to {frames} frames; {spent:.0f} s of re-reads did not end it: the line is cut")
+                    ran_on = False
+                    break
+                # it ran into the ceiling: the stop token was never drawn (Qwen3-TTS at its usual temperature, on
+                # some lines — a run-on of noise); read it again, calmer and with the next seed (some lines run on
+                # at most seeds even then: the 1.7B int4 model on a dated Chinese line ends one in three or four)
+                log.warning(f"Qwen: a read ran on to {frames} frames, reading it again ({again}/{STALL_RETRIES}) at a lower temperature")
+                again_read = read({**self.sampling, "temperature": calm, "max_tokens": frames}, None if seed is None else seed + again)
+                if again_read is None:
+                    return np.zeros(0, np.float32)
+                parts, ran_on = again_read
+            if ran_on:  # nothing better to give: the cut read is kept. No channel to the screen from here: the log
+                log.error(f"Qwen: a read ran on to {frames} frames every time; the line is cut at {frames} frames")
         finally:
             for name in swapped:
                 model.__dict__.pop(name, None)  # back to the model's own
         return self._finish(parts, speed)
 
     def _stream(self, model, text, wav, ref_text, how, should_stop, seed, on_chunk):
-        """Breeze, chunk by chunk, at one gain for this voice: a sentence can't be measured before it plays,
-        so the voice's usual loudness is brought to LEVEL_DB (the median gain of its last GAIN_SENTENCES
-        sentences, so one odd sentence doesn't move the next; for its first sentence, the first chunk of
-        clear speech, at most FIRST_GAIN_MAX), and a sentence spoken softer or louder stays so. Chunks
-        before the gain is known wait for it; a sentence that never gets that loud is levelled whole at
-        the end and doesn't count toward the voice's gain. Peaks are rounded off per chunk."""
-        key = (wav, how)
-        recent = self.gains.get(key) or []
-        gain, waiting = (float(np.median(recent)) if recent else None), []
-        def each(chunk):
-            nonlocal gain
-            if gain is None:
-                waiting.append(chunk)
-                if (first := gain_for(chunk, SPEECH_RMS)) is None:
-                    return
-                gain = min(first, FIRST_GAIN_MAX)
-                chunk, waiting[:] = np.concatenate(waiting), []
-            on_chunk(soft_limit(np.nan_to_num(chunk) * gain))
-        parts = breeze.speak(model, text, wav, ref_text, how or "", self.cfg.get("voices_dir", ""), self.loaded_model,
-                             should_stop, seed, on_chunk=each, chunk_s=self.cfg.get("stream_chunk_s", breeze.STREAM_S))
-        if parts and (whole := gain_for(np.concatenate(parts), SPEECH_RMS)) is not None:  # a hush doesn't count
-            self.gains[key] = (recent + [whole])[-GAIN_SENTENCES:]
-        if waiting and not should_stop():
-            on_chunk(level(np.concatenate(waiting)))  # never clear speech: levelled whole, as before
+        """Breeze, chunk by chunk, at one gain for this voice (SteadyGain)."""
+        each, end = self.steady.sentence((wav, how), on_chunk)
+        breeze.speak(model, text, wav, ref_text, how or "", self.cfg.get("voices_dir", ""), self.loaded_model,
+                     should_stop, seed, on_chunk=each, chunk_s=self.cfg.get("stream_chunk_s", breeze.STREAM_S),
+                     sampling=self.sampling)
+        end(should_stop())
         return np.zeros(0, np.float32)
 
     def _finish(self, parts, speed=1.0):

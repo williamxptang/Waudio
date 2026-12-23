@@ -15,13 +15,8 @@ import mlx.core as mx
 import numpy as np
 from mlx_audio.stt.utils import load_model
 
-TAG = re.compile(r"^language (.*?)<asr_text>")
-SPECIAL = re.compile(r"<\|[^|]*\|>")
-BLOCK = {  # what a strict language can't write. The language tag is only a hint: the model writes
-    # what it hears whatever the tag says. Chinese speech then comes out translated. No rule for
-    # Chinese: blocking Latin letters loses the English words said in it, to "，<*>" and worse.
-    # � = part of a character: rare Chinese ones take several tokens.
-    "english": re.compile("[\u3000-\u303f\u3400-\u9fff\uf900-\ufaff\uff00-\uffef\ufffd]")}
+from ..asr_text import BLOCK, TAG, parse  # shared with the model server's dictation (no model library)
+
 CHECK_EVERY = 8  # tokens between should_stop polls
 DRAFT_RUN = (4, 8, 32)  # a draft's tokens checked in one pass: at least, to start with, at most — doubled after
                         # a pass that kept them all, cut to what was kept plus a few after one that didn't
@@ -69,13 +64,6 @@ def draft_ahead(written, draft, k, near=0):
                 if draft[i:i + n] == tail:
                     return draft[i + n:i + n + k], i + n
     return draft[near:near + k], near
-
-
-def parse(raw):
-    """'language Chinese<asr_text>你好' -> ('Chinese', '你好'); no tag -> (None, raw)."""
-    m = TAG.match(raw)
-    text = raw[m.end():] if m else raw
-    return (m.group(1) if m else None), SPECIAL.sub("", text).strip()
 
 
 class Runner:

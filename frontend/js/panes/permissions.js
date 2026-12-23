@@ -61,6 +61,8 @@ export function render(state, { rerender }) {
 const safariStatus = (on) => on === true ? h("span", { class: "tag pass dot" }, "on")
   : on === false ? h("span", { class: "tag warn dot" }, "off") : h("span", { class: "tag" }, "not known yet");
 const extStatus = (b) => b.extension === "on" ? h("span", { class: "tag pass dot" }, "on")
+  : b.extension === "elsewhere" ? h("span", { class: "tag warn dot" }, "loaded from another folder")
+  : b.extension === "unknown" ? h("span", { class: "tag warn dot" }, "can't tell")
   : b.extension === "off" ? h("span", { class: "tag warn dot" }, "switched off")
   : h("span", { class: "tag warn dot" }, "not loaded");
 
@@ -70,7 +72,11 @@ function browsersGroup(info) {
   const setUp = (row) => async () => {
     try {
       const r = await api.browserSetup(row.key);
-      toast(`${row.name}: switch on Developer mode, click Load unpacked, pick the folder now shown in Finder (its path is copied: ${r.folder})`);
+      // the folder is under the hidden ~/Library: the keys that reach it in Chrome's own picker (its path is copied)
+      const steps = `In ${row.name}: switch on Developer mode, click Load unpacked, then press ⌘⇧G, ⌘V, Return, and Select` +
+        (r.shortcut ? ` (or pick “${NAME} for Chrome” in your home folder)` : "");
+      // one message (a second toast would take the first's place): the steps, then what couldn't be done
+      toast(r.unregistered?.length ? `${steps}. ${NAME} couldn't write its helper's registration for ${r.unregistered.join(", ")} (macOS keeps that browser's files from it): run install.sh again in Terminal.` : steps);
     } catch (e) { toast(e.message, true); }
   };
   return group("Browsers",
@@ -82,8 +88,23 @@ function browsersGroup(info) {
       } }, "Open in Safari")),
     ...rows.map((row) => field(h("span", { class: "perm-name" }, row.name, extStatus(row)),
       row.extension === "on" ? `Reads web pages aloud in ${row.name}${row.helper ? "" : " — click Set up so it can reach the app"}.`
+        : row.extension === "unknown" ? `macOS doesn't let ${NAME} read ${row.name}'s files, so it can't tell which folder ${row.name} runs it from. To have your plugins' tabs, Set up shows the folder to load; Load unpacked it (it takes the place of any other).`
+        : row.extension === "elsewhere" ? `${row.name} runs it from another folder, so your plugins' tabs aren't in it: Set up shows the folder to load; Load unpacked it (it takes the other's place).`
         : `Load it by hand once (${row.name} lets no app install it): Set up opens its extensions page and shows the folder to load.`,
       h("button", { class: row.extension === "on" && row.helper ? "btn ghost sm" : "btn primary sm", onClick: setUp(row) }, "Set up"))),
     rows.length ? null : field("Chrome and others", "No Chromium browser (Chrome, Edge, Brave, Opera, Vivaldi, Arc) on this Mac.", null),
+    partsField(b.assembled),
   );
+}
+
+// plan 8: Waudio for Chrome built with the approved plugins' parts (their tabs follow Waudio's own)
+function partsField(a) {
+  const refused = Object.entries(a?.refused || {});
+  if (!a || (!a.parts.length && !refused.length)) return null;
+  const tabs = a.parts.map((p) => `${p.id}${p.adds.length ? ` (adds: ${p.adds.join(", ")})` : ""}`);
+  return field("Plugin tabs",
+    [tabs.length ? `${NAME} for Chrome is built with ${tabs.join("; ")}, in ${a.folder}.` : `${NAME} for Chrome is built in ${a.folder}, with no plugin tabs.`,
+     ...refused.map(([id, why]) => ` Left out: ${id}, ${why}.`),
+     a.linked ? "" : " After a change, reload it on the browser's extensions page (it reloads itself while it is connected)."].join(""),
+    null);
 }

@@ -18,7 +18,7 @@ export function miniSeg(value, options, onChange, { disabled = false, title } = 
 
 // The voice's facts as the app reads them (tts.voice_info): sex, race, accent, age, default.
 const RACE = (r) => r.split("-").filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join(" ");
-export const raceName = (r) => (r === "ukar-mukk" ? "Uka'r Mukk" : RACE(r));
+export const raceName = (r) => RACE(r);
 export const SEX_TONE = { F: "neg", M: "wgt" };
 export const AGE_TONE = { Young: "pos", Adult: "neu", Old: "ref" };
 

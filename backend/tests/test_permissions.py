@@ -8,6 +8,7 @@ listener runs on Accessibility) and never reported. Each check builds its own ap
 
   python3 backend/tests/test_permissions.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import shutil, sys, tempfile, threading
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

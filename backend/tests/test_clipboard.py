@@ -9,6 +9,7 @@ The real clipboard code in platforms/macos.py runs against a stand-in for NSPast
 
   python3 backend/tests/test_clipboard.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import shutil, sys, tempfile, threading, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -86,7 +87,7 @@ class R:  # engine result
 
 class FakeEngine:
     loaded = True; loaded_model = "x"
-    def transcribe(self, a, language=None, prefix="", strict=False, draft=""): return R("hello there")
+    def transcribe(self, a, language=None, prefix="", strict=False, draft="", should_cancel=None): return R("hello there")
     def rollback(self, raw, n=5): return ""
     def load(self): pass
 

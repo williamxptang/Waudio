@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Dictation and read aloud with their model in a worker process (backend/waudio/worker/remote.py):
 the real Engine and RemoteTts, real worker processes, stand-in models (FakeAsr, FakeTts below, run
-by this file as the worker). The repeat-loop stop reaches the model across the pipe; speech comes
-back whole or chunk by chunk and stops when told; a missing voice is still VoiceMissing; a worker
+by this file as the worker; dictation through the worker's own Asr handler). The repeat-loop stop
+crosses the pipe by name and runs beside the model; speech comes back whole or chunk by chunk and stops
+when told; a missing voice is still VoiceMissing; a worker
 that dies leaves the model unloaded and the next use loads it again; unload ends the process; the
 engine itself never imports a model library.
 
   python3 backend/tests/test_remote.py
 """
-import os, sys
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
+import os, sys, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
@@ -19,42 +21,51 @@ from waudio.worker import client
 from waudio.worker.client import WorkerDied, WorkerError
 client.CRASH_DIR = Path(tempfile.mkdtemp())  # never your real logs folder
 from waudio.worker.remote import RemoteRunner, RemoteTts
+from waudio.worker.__main__ import Asr
 
 CMD = ([sys.executable, str(Path(__file__).resolve()), "--worker"], {})
 RATE = 24000
 
 
-class FakeAsr:
-    """Hears "hello" in any audio; context "crash" ends the process; context "loop" says the same
-    word until should_stop agrees (as a model stuck in a repeat loop would)."""
-    methods = ("transcribe", "rollback")
+class FakeRunner:
+    """A dictation model that hears "hello" in any audio; context "crash" ends the process; context "loop"
+    says the same word until should_stop agrees (as a model stuck in a repeat loop would)."""
 
-    def __init__(self, start):
-        self.info = {}
-
-    def transcribe(self, args, arrays, ask):
-        if args["context"] == "crash":
+    def transcribe(self, audio, language, max_tokens, context, should_stop, prefix="", strict=False, draft=""):
+        if context == "crash":
             os._exit(9)
-        if args["context"] == "dump":  # what faulthandler writes when a model library crashes in C
+        if context == "dump":  # what faulthandler writes when a model library crashes in C
             import faulthandler
             from waudio.worker import __main__ as worker
             faulthandler.dump_traceback(file=worker._crash_file, all_threads=True); worker._crash_file.flush()
             os._exit(11)  # not a real segfault: that would leave a macOS crash report (test_worker_crash.py does it)
         text = "hello"
-        if args["context"] == "loop":
+        if context == "loop":
             for _ in range(10_000):
                 text += " again"
-                if ask("should_stop", {"text": text}):
+                if should_stop(text):
                     break
-        if args["context"] == "cap":  # ran to max_tokens
-            return [args["language"] or "English", text, args["prefix"] + text, True], []
-        if args["context"] == "caploop":  # ran to max_tokens saying the same thing over and over
+        if context == "cap":  # ran to max_tokens
+            return language or "English", text, prefix + text, True
+        if context == "caploop":  # ran to max_tokens saying the same thing over and over
             text = "hello " + "again " * 30
-            return [args["language"] or "English", text, args["prefix"] + text, True], []
-        return [args["language"] or "English", text, args["prefix"] + text], []
+            return language or "English", text, prefix + text, True
+        return language or "English", text, prefix + text
 
-    def rollback(self, args, arrays, ask):
-        return args["raw"][:-args["tokens"]], []
+    def rollback(self, raw, tokens=5):
+        return raw[:-tokens]
+
+
+class FakeAsr(Asr):
+    """The worker's own dictation handler, its model the stand-in above."""
+    def __init__(self, start):
+        self.runner, self.info = FakeRunner(), {}
+
+
+class StubCall:
+    """What a handler's method gets in the worker (worker/__main__.py Call), for calling it here."""
+    def emit(self, *a, **k): pass
+    def stopped(self): return False
 
 
 class FakeTts:
@@ -65,19 +76,21 @@ class FakeTts:
     def __init__(self, start):
         self.info = {"sample_rate": RATE, "is_breeze": start["cfg"]["model"] == "breeze"}
 
-    def speak(self, args, arrays, ask):
+    def speak(self, args, arrays, call):
         if args["text"] == "crash":
             os._exit(9)
         if args["voice"] == "nobody":
             raise tts.VoiceMissing("nobody")
         made = []
         for i in range(4):
-            if ask("should_stop", {}):
+            if args["text"] == "Slow.":
+                time.sleep(0.5)  # a long piece: the engine's stop reaches it mid-way
+            if call.stopped():
                 return None, [np.zeros(0, np.float32)]
             chunk = np.full(RATE // 4, 0.1 * (i + 1), np.float32)
             made.append(chunk)
             if args["stream"]:
-                ask("on_chunk", {}, [chunk])
+                call.emit("chunk", {}, [chunk])
         whole = np.concatenate(made)[:int(RATE / args.get("speed", 1.0))]  # stands in for the stretch
         return None, [np.zeros(0, np.float32) if args["stream"] else whole]
 
@@ -192,8 +205,9 @@ def read_aloud_runs_in_a_worker_whole_or_in_chunks():
     rest = t.speak("One sentence.", on_chunk=lambda a: chunks.append(len(a)))
     assert chunks == [RATE // 4] * 4 and len(rest) == 0, chunks
     asked = []
-    stop = lambda: asked.append(1) or len(asked) > 2
-    assert len(t.speak("Stopped.", should_stop=stop)) == 0 and len(asked) == 3
+    stop = lambda: asked.append(1) or len(asked) > 2  # true from its third look on
+    assert len(t.speak("Slow.", should_stop=stop)) == 0 and len(asked) >= 3  # stopped: nothing comes back
+    assert len(t.speak("One sentence.", should_stop=lambda: False)) == RATE  # the next piece is whole
     t.unload()
     assert not t.loaded and not workers()
 
@@ -239,9 +253,9 @@ def the_worker_hands_a_parts_speed_to_its_engine():
         def speak(self, text, **how): self.how = how; return np.zeros(RATE, np.float32)
     w = Tts.__new__(Tts); w.engine = Engine()  # without loading a model
     args = {"text": "a", "voice": None, "persona_text": None, "cfg": {}, "stream": False}
-    w.speak({**args, "speed": 1.5}, [], lambda *a: False)
+    w.speak({**args, "speed": 1.5}, [], StubCall())
     assert w.engine.how["speed"] == 1.5, w.engine.how
-    w.speak(args, [], lambda *a: False)  # an app from before part speeds: as before
+    w.speak(args, [], StubCall())  # an app from before part speeds: as before
     assert w.engine.how["speed"] == 1.0, w.engine.how
 
 
@@ -258,7 +272,7 @@ def a_dictation_cut_at_the_token_cap_says_so_across_the_pipe():
     for answer, capped in ((("English", "hi", "hi", True), True), (("English", "hi", "hi", False), False),
                            (("English", "hi", "hi"), False)):
         w.runner = Runner(answer)
-        assert w.transcribe(args, [np.zeros(1, np.float32)], lambda *a: False)[0][3] is capped, answer
+        assert w.transcribe(args, [np.zeros(1, np.float32)], StubCall())[0][3] is capped, answer
     e = Engine({"model": "m", "backend": "fake", "hotwords": ["cap"], "language": "auto"})  # the context reaches FakeAsr in the worker
     assert e.transcribe(np.zeros(16000, np.float32)).capped is True
     e.cfg["hotwords"] = ["caploop"]  # the budget ran out inside a repeat loop: the loop is cut, nothing is missing
@@ -274,14 +288,14 @@ def a_lines_mood_reaches_the_engine_in_the_worker():
     from waudio.worker.__main__ import Tts
     class Pipe:  # stands in for the worker process: keeps what is sent, as the pipe carries it (JSON)
         alive = True
-        def call(self, method, args, callbacks=None): self.args = json.loads(json.dumps(args)); return None, [np.zeros(0, np.float32)]
+        def call(self, method, args, arrays=(), events=None, should_cancel=None): self.args = json.loads(json.dumps(args)); return None, [np.zeros(0, np.float32)]
     class Engine:  # stands in for the voice model: notes what it was asked
         def speak(self, text, **how): self.how = how; return np.zeros(RATE, np.float32)
     w = Tts.__new__(Tts); w.engine = Engine()  # without loading a model
     for persona, moody in ((tts.Moody("Sad now. " + tts.MOOD_LEAD), True), ("Calm.", False), (None, False)):
         t = RemoteTts({"model": "plain"}, cmd=CMD); t.worker, t.loaded_model = Pipe(), "plain"
         t.speak("a", persona_text=persona)
-        w.speak(t.worker.args, [], lambda *a: False)
+        w.speak(t.worker.args, [], StubCall())
         assert w.engine.how["persona_text"] == persona and isinstance(w.engine.how["persona_text"], tts.Moody) == moody, (persona, w.engine.how)
 
 

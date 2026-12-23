@@ -6,6 +6,7 @@ quiet at its ends. No model: a stand-in engine hands back known sound, whole or 
 
   python3 backend/tests/test_readlog.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import json, sys, tempfile, time
 from pathlib import Path
 

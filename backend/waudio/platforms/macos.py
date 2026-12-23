@@ -2,7 +2,7 @@
 System Settings links for permissions. The permissions (Microphone, Accessibility, Input
 Monitoring) belong to Waudio.app, whose host (packaging/macos/Host.swift) starts this Python
 process as its child."""
-import ctypes, ctypes.util, json, os, plistlib, re, subprocess, sys, threading, time
+import contextlib, ctypes, ctypes.util, json, os, plistlib, re, subprocess, sys, threading, time
 from pathlib import Path
 
 import Quartz
@@ -58,10 +58,25 @@ TAP_DISABLED = {0xFFFFFFFE, 0xFFFFFFFF}  # kCGEventTapDisabledByTimeout / ByUser
 _tap_timeouts = []  # monotonic times macOS switched a tap off (tap_trouble() reads them)
 
 
+# macOS ends the whole process (SIGABRT) when two threads ask it for the input source at the same moment, and each
+# pynput listener asks as it starts, on its own thread. So every such question here waits for the one before.
+_ask_input_source = threading.Lock()
+
+
 def _patch_pynput():
     from pynput._util import darwin as d
+    from pynput.keyboard import _darwin as k
     if getattr(d.ListenerMixin, "_wd_patched", False):
         return
+    ask = k.keycode_context
+
+    @contextlib.contextmanager
+    def one_at_a_time():
+        with _ask_input_source, ask() as layout:  # only the question: a listener keeps the answer while it runs
+            pass
+        yield layout
+
+    k.keycode_context = one_at_a_time
     create, handler = d.ListenerMixin._create_event_tap, d.ListenerMixin._handler
 
     def create_event_tap(self):
@@ -272,9 +287,10 @@ def refresh_paste_key():
     """Also the copy key (read-aloud copies a selection when the app won't say what it is) and
     what the input source is."""
     global _paste_vk, _copy_vk, _plain_layout, _keyboard_language
-    _paste_vk = _lookup_paste_key()
-    _copy_vk = _lookup_paste_key("c", 8)
-    kind, languages = _input_source()
+    with _ask_input_source:
+        _paste_vk = _lookup_paste_key()
+        _copy_vk = _lookup_paste_key("c", 8)
+        kind, languages = _input_source()
     _plain_layout = kind == "TISTypeKeyboardLayout"  # ABC, British, Dvorak … not Pinyin, Zhuyin, Japanese …
     _keyboard_language = languages[0] if languages else None  # a layout lists every language it can write, its own first
 
@@ -648,12 +664,17 @@ def hud(state, detail=""):
     """The floating pill, drawn by the host: listening | live (confirmed \x01 unfinished) |
     transcribing | loading | done (final text) | preview | sizing / sizing_done (a Settings slider
     dragged / let go) | reading (the sentence being read
-    aloud) | hide; any other state hides it. Never
+    aloud) | notice (a message, read out by VoiceOver too; a long one keeps its start) | ended (the work
+    behind the pill is over: nothing comes back after a notice) | hide; any
+    other state hides it. Never
     logged by the host (detail may be dictated text). Runs of white space become one space —
     the space between the confirmed words and the unfinished ones is kept — and long text keeps
     its end."""
     if HOSTED:
         import re
+        if state == "notice":  # a message: its start says what happened, so a long one keeps that
+            say(f"WAUDIO_HUD={state}|{' '.join(str(detail).replace('|', '/').split())[:HUD_MAX]}")
+            return
         firm, _, rest = str(detail).replace("|", "/").partition("\x01")
         firm, rest = re.sub(r"\s+", " ", firm), re.sub(r"\s+", " ", rest)
         if firm.endswith(" ") and rest.startswith(" "):
@@ -694,6 +715,19 @@ def pill_hint(text):
     """A short note of ours in the pill's key-hint row for 2 s ("Esc again to cancel")."""
     if HOSTED:
         say("WAUDIO_PILL_HINT=" + " ".join(str(text or "").split())[:60])
+
+
+def pill_note(text):
+    """A message in the pill's key-hint row while dictating (the microphone switched…): up to two
+    lines, as long as a notice stays; not read out by VoiceOver (the microphone would hear it)."""
+    if HOSTED:
+        say("WAUDIO_PILL_NOTE=" + " ".join(str(text or "").split())[:HUD_MAX])
+
+
+def announce(text):
+    """A message for VoiceOver only (while reading aloud the pill keeps its sentence)."""
+    if HOSTED:
+        say("WAUDIO_ANNOUNCE=" + " ".join(str(text or "").split())[:HUD_MAX])
 
 
 def pill_place(on):
@@ -943,6 +977,28 @@ def _read_host():
     for line in sys.stdin:
         if job := _host_line(line):
             _host_jobs.put(job)
+    _host_gone()  # stdin closed: the app is gone (quit, crashed or killed), and nothing else would stop this engine
+
+
+HOST_GONE_EXIT_S = 10  # after the engine's own quit starts, a process still alive this long is ended
+
+
+def _host_gone():
+    """The host's pipe closed: run the engine's normal quit (HOST_COMMANDS["host_gone"], app.py's quit), and end the
+    process 10 s later if it is still there. Before app.py has registered it, exit at once."""
+    import logging
+    logging.getLogger("waudio").info("host gone: quitting")
+    quit_now = HOST_COMMANDS.get("host_gone")
+    if quit_now is None:
+        os._exit(0)
+        return  # (a test replaces os._exit)
+    timer = threading.Timer(HOST_GONE_EXIT_S, os._exit, (0,))
+    timer.daemon = True
+    timer.start()
+    try:
+        quit_now()
+    except Exception:
+        logging.getLogger("waudio").exception("host gone: quit failed")
 
 
 def _host_line(line):
@@ -961,6 +1017,8 @@ def _host_line(line):
             text = None
         if isinstance(text, str):
             return _when_ready("read", text)
+    elif line.startswith("WAUDIO_ANSWER "):  # the owner's answer in the app's panel: heard at once
+        _host_answer(line.split(" ", 1)[1])
     elif line.startswith("WAUDIO_DO "):
         words = line.split()
         if len(words) > 1:
@@ -1066,6 +1124,91 @@ def ask_restart(text):
     return r.returncode == 0 and "Restart now" in r.stdout
 
 
+ASK_SHOWN_S = 3  # the host says it showed the panel within this, or the plain dialog is used instead
+ASK_GRACE_S = 10  # past its own give-up time, a panel with no answer at all is "never asked" (not a No)
+_asks = {}  # ask id -> {"shown": Event, "done": Event, "button": ...}: the host's panels (Host.swift OwnerAsk)
+_asks_lock = threading.Lock()
+_NOT_SHOWN = object()
+
+
+def _ask_host(title, text, timeout_s, remember):
+    """The app's own panel for the owner's Allow / Deny (`WAUDIO_ASK` / `WAUDIO_ANSWER`). -> as ask_owner, or
+    _NOT_SHOWN when the host didn't put it up (an older app): then the plain dialog asks."""
+    import secrets
+    aid = secrets.token_hex(8)
+    if remember:  # a plugin's own label (its manifest): one plain line, short, no control or direction marks
+        remember = " ".join("".join(ch for ch in str(remember) if ch.isprintable() and not 0x200E <= ord(ch) <= 0x202E
+                                    and not 0x2066 <= ord(ch) <= 0x2069).split())[:48] or "Allow, and remember"
+    ask = {"shown": threading.Event(), "done": threading.Event(), "button": None}
+    with _asks_lock:
+        _asks[aid] = ask
+    try:
+        say("WAUDIO_ASK " + json.dumps({"id": aid, "title": title, "text": text,
+                                         "allow": "Allow once" if remember else "Allow", "remember": remember or "",
+                                         "timeout": int(timeout_s)}, ensure_ascii=False))
+        if not ask["shown"].wait(ASK_SHOWN_S):
+            say(f"WAUDIO_ASK_END {aid}")  # (a panel that comes up late goes again: its Allow would answer nothing)
+            return _NOT_SHOWN
+        if not ask["done"].wait(timeout_s + ASK_GRACE_S):  # (the panel gives up by itself at timeout_s: an answer is due)
+            return None
+        button = ask["button"]
+        return True if button == "allow" else "remember" if remember and button == "remember" else False
+    finally:
+        with _asks_lock:
+            _asks.pop(aid, None)
+
+
+def _host_answer(body):
+    """`WAUDIO_ANSWER {json}` from the host: its panel is up ("shown"), or how it was answered ("button")."""
+    try:
+        o = json.loads(body)
+    except ValueError:
+        return
+    if not isinstance(o, dict) or not isinstance(o.get("id"), str):
+        return
+    with _asks_lock:
+        ask = _asks.get(o["id"])
+    if ask is None:
+        return
+    if o.get("shown") is True:
+        ask["shown"].set()
+    elif "button" in o:
+        ask["button"] = o["button"] if o["button"] in ("allow", "remember", "deny") else None
+        ask["shown"].set()
+        ask["done"].set()
+
+
+def ask_owner(title, text, timeout_s, remember=None):
+    """The owner's Allow / Deny for something a program asked for (a session grant, a plugin's action): Deny is the
+    default and the answer to Return; gone unanswered after timeout_s it is a No. remember: a third button's label (an
+    action's "remember", e.g. "Allow, and remember this site"), then Allow reads "Allow once". -> True on Allow,
+    "remember" on the third button, False on the owner's Deny or no answer, None when the dialog couldn't be shown
+    (never a yes, nor the owner's No). Under the app, its own panel (Host.swift OwnerAsk); else AppleScript's."""
+    if HOSTED and (got := _ask_host(title, text, timeout_s, remember)) is not _NOT_SHOWN:
+        return got
+    allow = "Allow once" if remember else "Allow"
+    buttons = ", ".join(json.dumps(b, ensure_ascii=False) for b in ["Deny", allow] + ([remember] if remember else []))
+    script = (f'display dialog {json.dumps(text, ensure_ascii=False)} with title '
+              f'{json.dumps(f"{NAME}: {title}", ensure_ascii=False)} buttons {{{buttons}}} default button "Deny" '
+              f'cancel button "Deny" with icon caution giving up after {int(timeout_s)}')
+    try:
+        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=timeout_s + 10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode == 0:  # "button returned:<label>, gave up:<true|false>": the label read whole, never a part of it
+        out = r.stdout.strip()
+        head, sep, gave_up = out.rpartition(", gave up:")
+        if not sep or not head.startswith("button returned:") or gave_up not in ("true", "false"):
+            return None
+        if gave_up == "true":
+            return False
+        pressed = head[len("button returned:"):]
+        if remember and pressed == remember:
+            return "remember"
+        return pressed == allow
+    return False if "(-128)" in (r.stderr or "") else None  # -128: the owner pressed Deny (the cancel button)
+
+
 def free_memory_gb():
     """Memory a newly loaded model can use (free + inactive + speculative + purgeable pages), or None."""
     try:
@@ -1112,9 +1255,9 @@ def open_permission(name):
 
 
 # ---------- files, login, logs ----------
-def pick_folder(start=None):
+def pick_folder(start=None, prompt="Choose the folder that holds your speech models"):
     """Native folder picker; returns a path or None if cancelled."""
-    script = 'POSIX path of (choose folder with prompt "Choose the folder that holds your speech models"'
+    script = f'POSIX path of (choose folder with prompt "{prompt}"'
     if start and Path(start).expanduser().is_dir():
         script += f' default location (POSIX file "{Path(start).expanduser()}")'
     r = subprocess.run(["osascript", "-e", script + ")"], capture_output=True, text=True)
@@ -1146,6 +1289,16 @@ def log_dir():
     return Path(f"~/Library/Logs/{NAME}").expanduser()
 
 
+def wbridge_folder():
+    """Wbridge's own folder (its admin-token, and the `stopped` file its watchdog obeys)."""
+    return Path("~/Library/Application Support/Wbridge").expanduser()
+
+
+def wbridge_start_argv(uid, label):
+    """The command that starts Wbridge's watchdog (launchd) now."""
+    return ["launchctl", "kickstart", f"gui/{uid}/{label}"]
+
+
 def api_dir():
     """The app group's folder: where the Waudio API's socket is, the one place a Safari extension's
     sandbox (and every other program) can reach. The app and its engine are signed into the group.
@@ -1161,6 +1314,39 @@ def api_dir():
     if url is not None and url.path():
         return Path(str(url.path()))
     return Path(f"~/Library/Group Containers/{APP_GROUP}").expanduser()
+
+
+SECRETS = f"{NAME} hub"  # the login keychain's service name for the hub's keys (one item per backend)
+
+
+def has_secret(name):
+    """Is a backend's key in the login keychain? (The key itself isn't read.)"""
+    try:
+        return subprocess.run(["security", "find-generic-password", "-s", SECRETS, "-a", name],
+                              capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def secret(name):
+    """A key the hub keeps for a backend (DeepSeek's API key), from the login keychain; None if there is none."""
+    try:
+        r = subprocess.run(["security", "find-generic-password", "-s", SECRETS, "-a", name, "-w"],
+                           capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):  # a stuck keychain: as if there were no key (the hub says so)
+        return None
+    return r.stdout.rstrip("\n") if r.returncode == 0 and r.stdout.strip() else None
+
+
+def set_secret(name, value):
+    """Keep (or replace) a backend's key in the login keychain; "" removes it. -> True when done.
+    (security takes the key as an argument: it is on this Mac's process list for that moment only.)"""
+    if not value:
+        subprocess.run(["security", "delete-generic-password", "-s", SECRETS, "-a", name], capture_output=True, timeout=10)
+        return True
+    r = subprocess.run(["security", "add-generic-password", "-s", SECRETS, "-a", name, "-w", value, "-U"],
+                       capture_output=True, timeout=10)  # -U replaces the old one only once the new one is in
+    return r.returncode == 0
 
 
 def data_dir():

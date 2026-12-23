@@ -5,6 +5,7 @@ with its entry (delete, clear, keep_days), and "What I said" saved beside the te
 
   python3 backend/tests/test_history_audio.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import json, os, stat, sys, tempfile, time
 from pathlib import Path
 import numpy as np

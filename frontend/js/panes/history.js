@@ -1,12 +1,14 @@
-// History pane: every dictation ([history]), newest on top — a new one pushes the rest down.
+// History pane, in two tabs (#history/dictations, #history/calls; #history alone: Dictations): Calls (history/calls.js: the calls
+// programs made through the hub) and Dictations: every dictation ([history]), newest on top — a new one pushes the rest down.
 // Search, Copy, Transcribe again (the newest 3 keep their recording, until a restart; every kept one with
-// Keep recordings on) and Delete per entry, Clear history; both deletions ask twice (components/confirm.js).
+// Keep recordings on; with History off, those 3 are listed on their own, "Not saved") and Delete per entry, Clear history; both deletions ask twice (components/confirm.js).
 // A kept recording also gets Play and a "What I said" box: the words you really said, saved on change.
 // The list is fetched on its own (it can be long); the pane redraws when state.history.version moves.
 import { api } from "../api.js";
 import { confirmDelete } from "../components/confirm.js";
 import { select, toggle } from "../components/controls.js";
 import { field, group, h, header, toast } from "../ui.js";
+import { calls } from "./history/calls.js";
 
 const PAGE = 200;
 let query = "";   // kept across redraws
@@ -15,7 +17,10 @@ let shown = PAGE;
 export const id = "history";
 export const title = "History";
 export const iconName = "history";
-export const slice = (s) => [s.settings.history, s.history];
+const TABS = [["dictations", "Dictations"], ["calls", "Calls"]];
+const tab = () => (location.hash.split("/")[1] === "calls" ? "calls" : "dictations");
+// (Calls: a new dictation must not redraw it)
+export const slice = (s) => (tab() === "calls" ? ["calls", s.hub?.on] : [s.settings.history, s.history]);
 
 const short = (t) => (t.length > 60 ? t.slice(0, 59) + "…" : t);
 const time = (t) => new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
@@ -27,7 +32,18 @@ function day(t) {
   return d.toLocaleDateString([], { weekday: "short", day: "numeric", month: "short", year: "numeric" });
 }
 
-export function render(state, { save, refresh }) {
+export function render(state, { save, refresh, rerender }) {
+  const active = tab();
+  const pick = (k) => {
+    if (k === active) return;
+    const focused = document.activeElement?.matches(".llm-tabs [data-tab]");
+    history.replaceState(null, "", location.search + `#history/${k}`);
+    rerender();
+    if (focused) document.querySelector(`.llm-tabs [data-tab="${k}"]`)?.focus();
+  };
+  const top = [...header("History", "everything you said"), h("div", { class: "field" }, h("div", { class: "ctl-row llm-tabs", role: "tablist", "aria-label": "History sections" }, TABS.map(([k, label]) => h("button", {
+    class: `btn sm ${active === k ? "primary" : "ghost"}`, role: "tab", "data-tab": k, "aria-selected": String(active === k), onClick: () => pick(k) }, label))))];
+  if (active === "calls") return h("div", {}, ...top, h("p", { class: "opt-note" }, "What programs asked of the hub today."), calls(state));
   const hs = state.settings.history || {};
   const count = state.history?.count ?? 0;
   const list = h("div", {}, h("div", { class: "hist-empty" }, "Loading…"));
@@ -53,7 +69,9 @@ export function render(state, { save, refresh }) {
       rows.push(h("div", { class: "hist-item" },
         h("div", { class: "hist-meta" }, time(e.t), e.app ? h("div", {}, e.app) : null,
           [e.lang, e.secs ? `${Math.round(e.secs)} s` : null].filter(Boolean).join(" · ") || null),
-        h("div", { class: "hist-text" }, e.text, e.audio ? said(e) : null),
+        h("div", { class: "hist-text" }, e.text, e.audio ? said(e) : null,
+          e.note ? h("div", { class: "hist-meta" }, e.note) : null,
+          e.mem ? h("div", { class: "hist-meta" }, "Not saved — its recording stays until a restart") : null),
         h("div", { class: "hist-actions" },
           h("button", { class: "btn sm ghost", onClick: async () => {
             try { await api.historyCopy(e.id); toast("Copied — press ⌘V to paste"); } catch (err) { toast(err.message, true); }
@@ -64,7 +82,7 @@ export function render(state, { save, refresh }) {
           } }, "Transcribe again") : null,
           h("button", { class: "btn sm danger-outline", onClick: async () => {
             const ok = await confirmDelete({ what: "this dictation", detail: `“${short(e.text)}” — ${d}, ${time(e.t)}.`,
-              final: e.audio ? "It is removed from your history on this Mac, with its recording." : "It is removed from your history on this Mac." });
+              final: e.mem ? "Its recording is removed from memory." : e.audio ? "It is removed from your history on this Mac, with its recording." : "It is removed from your history on this Mac." });
             if (!ok) return;
             try { await api.historyDelete(e.id); toast("Deleted"); await refresh(); } catch (err) { toast(err.message, true); }
           } }, "Delete"))));
@@ -112,7 +130,8 @@ export function render(state, { save, refresh }) {
 
   load();
   return h("div", {},
-    ...header("History", "everything you said", "Every dictation, newest on top — kept on this Mac only, never in the log. Menu → History… opens it."),
+    ...top,
+    h("p", { class: "opt-note" }, "Every dictation, newest on top — kept on this Mac only, never in the log. Menu → History… opens it."),
     group("Keep",
       field("Keep history", "Off: new dictations aren't saved (what's here stays until you clear it).",
         toggle(hs.keep !== false, (v) => save("history", "keep", v))),

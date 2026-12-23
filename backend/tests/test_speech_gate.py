@@ -9,6 +9,7 @@ The real benchmark clips at −12 / −20 dB are checked by test_engine.py --rea
 
   python3 backend/tests/test_speech_gate.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

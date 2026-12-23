@@ -7,6 +7,7 @@ stopped on request or after its time limit, its options checked.
 
   python3 backend/tests/test_developer.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import json, sys, tempfile, threading, time
 from pathlib import Path
 from types import SimpleNamespace

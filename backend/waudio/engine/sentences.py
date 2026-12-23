@@ -4,6 +4,8 @@ Pieces with nothing to say (only symbols, a bare list marker) are dropped. split
 each piece ends, so the reader can pause after it as a speaker would."""
 import re
 
+from .spoken import CITATION
+
 MAX_CHARS = 220     # longer sentences are cut at a comma, semicolon or colon
 FIRST_MAX = 120     # the first piece is kept shorter: it decides how soon you hear anything
 LATIN_END = re.compile(r"[.!?…]+[\"'”’)\]]*(?=\s|$)")
@@ -12,6 +14,7 @@ ABBREV = {"mr", "mrs", "ms", "dr", "prof", "st", "vs", "etc", "e.g", "i.e", "a.m
           "jr", "sr", "inc", "ltd", "co", "approx", "dept", "est", "mt"}
 SOFT = re.compile(r"(?<=[,;:])\s+|(?<=[，、；：])")
 SAYABLE = re.compile(r"[^\W_]")  # a letter, digit or CJK character
+CITATIONS = re.compile(rf"(?:\s*(?:{CITATION.pattern}))+")  # [12][13] after 。 or ……: still that sentence's
 
 
 PIECE_END = re.compile(r"[.!?…。！？；]+[\"'”’)\]」』）]*$")  # as LATIN_END / CJK_END: "；" ends a sentence
@@ -50,7 +53,8 @@ def _sentences(para):
     when the next word starts in lower case (p.m. on Monday)."""
     ends = []
     for m in CJK_END.finditer(para):
-        ends.append(m.end())
+        cited = CITATIONS.match(para, m.end())  # Chinese and Japanese only: English splits as it always did
+        ends.append(cited.end() if cited else m.end())
     for m in LATIN_END.finditer(para):
         word = re.findall(r"[\w.]+$", para[: m.start()])
         word = word[0].lower().rstrip(".") if word else ""

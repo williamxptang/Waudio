@@ -7,6 +7,7 @@ runs over the OCR research's pages and past outputs (~/Documents/Speech/mlx-stag
 
   python3 backend/tests/test_ocr_levers.py [--real]
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import json, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

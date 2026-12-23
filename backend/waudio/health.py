@@ -79,7 +79,23 @@ def problems(app, perms=None):
     out += [{k: v for k, v in p.items() if k not in ("title", "model")} for p in getattr(app, "check_problems", [])
             if still_holds(p, cfg)]
 
+    out += hub_problems(app)
     return sorted(out, key=lambda p: RANK[p["level"]])
+
+
+def hub_problems(app):
+    """The hub's and the plugins' problems (its "needs attention" list, a hub that is off) in the app's one list: the
+    status dot, Troubleshoot and the badge on the Hub, LLM or Plugins page count them too."""
+    out = []
+    hub = getattr(app, "hub", None)
+    if hub is None and getattr(app, "hub_problem", None):
+        out.append(problem("hub-off", YELLOW, "hub", f"{app.hub_problem}. Other programs can't reach the models.",
+                           "Show me"))
+    for item in (hub.attention.list() if hub is not None else []):
+        pane = "plugins" if item["key"].startswith("plugin") else "llm" if item["key"].startswith("wbridge") else "hub"
+        out.append(problem(f"hub:{item['key']}", YELLOW, pane, item["what"] + (f". {item['fix']}" if item.get("fix") else ""),
+                           "Show me", arg=("llm/settings/advanced" if item["key"] == "wbridge-refused" else "llm/overview") if pane == "llm" else None))
+    return out
 
 
 LIVE = ("permission:", "model", "read-model", "read-voice", "secure-input", "shortcut", "shortcut-warning", "restart", "error")

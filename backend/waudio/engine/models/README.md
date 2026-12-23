@@ -8,7 +8,7 @@ never in the engine: `models.load` starts the worker, closing it ends the proces
 
 | Module | Platform | Format | Status |
 |---|---|---|---|
-| `mlx_audio.py` | macOS, Apple Silicon | MLX (our `Qwen3-ASR-0.6B-mlx-int8`) | in use, benchmarked |
+| `mlx_audio.py` | macOS, Apple Silicon | MLX (our `Qwen3-ASR-1.7B-mlx-int8`) | in use, benchmarked |
 | `qwen_asr.py` | Linux / Windows, NVIDIA or CPU | original bf16 / FP8 via Qwen's `qwen-asr` (PyTorch) | to add |
 | `vllm.py` | Linux, NVIDIA Blackwell | NVFP4 | to add |
 | `llama_cpp.py` | any CPU / AMD / Windows | GGUF, if llama.cpp supports Qwen3-ASR's audio encoder | to check |
@@ -29,6 +29,6 @@ Qwen3-TTS or Breeze model and gives engine/tts.py the calls it needs (`load_mode
    Settings → Model lists every model folder it finds; ones no runner can use here are greyed out with the reason.
 2. Pick the model in Settings → Model (or set `backend` / `model` in `config.toml`).
 3. Benchmark it before daily use: same 400 clips as the MLX builds
-   (`~/Documents/Speech/ASR/test/bench.py` / `simple_run.py`), compared with `simple_0.6B-int8.jsonl`.
+   (`~/Documents/Speech/ASR/test/bench.py` / `simple_run.py`), compared with `simple_1.7B-int8.jsonl`.
 4. Keep the audio encoder at high precision (bf16) when quantizing; our 4-bit Mac builds
    translated Mandarin to English and garbled English words inside Chinese.

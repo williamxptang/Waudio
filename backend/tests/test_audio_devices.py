@@ -11,6 +11,7 @@ from the next block on, unless a dictation holds the microphone.
 
   python3 backend/tests/test_audio_devices.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import sys, threading, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -172,6 +173,7 @@ def a_device_error_offers_run_again_not_the_permission():
     class App:
         mic_lock = threading.Lock(); recording_voice = False
         class recorder: active = False
+        def claim_mic(self, take): return take()  # no plugins
     sd = fresh()
     sd.rec = lambda *a, **k: (_ for _ in ()).throw(PortAudioError("Error opening InputStream [PaErrorCode -9986]"))
     perms = osd.permissions

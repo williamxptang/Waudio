@@ -11,9 +11,11 @@ import logging, queue, threading, time
 
 import numpy as np
 
+from . import audio as sound
 from . import priority, readlog
 from .engine import sentences, spoken
 from .engine.tts import READ_SEED, Moody, VoiceMissing
+from .output import player as playback
 from .output.player import Player
 from .worker.remote import RemoteTts
 
@@ -56,6 +58,11 @@ class Reader:
     def loaded(self):
         return self.engine.loaded
 
+    @property
+    def resident(self):
+        """Whether this Mac holds a voice model in memory (a reading routed to the model server is ready without one)."""
+        return getattr(self.engine, "resident", self.engine.loaded)
+
     def read(self, text, voice=None):
         """voice: a preset name for this text only (None: the chosen voice, Settings → Speech)."""
         return self.read_parts([(text, voice, None)])
@@ -88,10 +95,11 @@ class Reader:
         self.on_change()
         return True
 
-    def stop(self):
+    def stop(self, keep=True):
+        """keep=False (Unload all, closing): the speaker is closed as the reading ends, not kept on."""
         with self.lock:
             was = self.active
-            self._stop_locked()
+            self._stop_locked(keep)
             if was:
                 self.hud("hide")
         if was:
@@ -126,13 +134,15 @@ class Reader:
         log.info("reading resumed")
         self.on_change()
 
-    def _stop_locked(self):
+    def _stop_locked(self, keep=True):
         self.generation += 1
         self.active = False
         self.part = None
         self.finished = False
         self.hold = False
         if self.player:
+            if not keep:
+                self.player.keep_s = 0.0  # (read at its end, which comes after this: never kept)
             self.player.stop()
             self.player = None
 
@@ -140,6 +150,7 @@ class Reader:
         self.jobs.put(("load", None))
 
     def unload(self):
+        sound.release_kept()  # (the owner's Unload all: the kept speaker goes too)
         self.jobs.put(("unload", None))
 
     def test_sentence(self, text, timeout=300):
@@ -173,11 +184,12 @@ class Reader:
 
     def unload_if_idle(self):
         minutes = self.cfg.get("unload_after_minutes", 0)
-        if minutes and self.loaded and not self.active and time.monotonic() - self.last_used > minutes * 60:
-            self.unload()
+        if minutes and self.resident and not self.active and time.monotonic() - self.last_used > minutes * 60:
+            self.jobs.put(("unload", "idle"))
 
     def close(self):
-        self.stop()
+        self.stop(keep=False)
+        sound.release_kept()
         self.jobs.put(None)
 
     # ---------- worker ----------
@@ -197,6 +209,9 @@ class Reader:
                             raise VoiceMissing(voice or self.cfg.get("voice", ""))  # before a long model load
                 if kind in ("load", "read"):
                     self._load()  # also swaps to a newly chosen model
+                minutes = self.cfg.get("unload_after_minutes", 0)
+                if kind == "unload" and arg == "idle" and minutes and time.monotonic() - self.last_used <= minutes * 60:
+                    continue  # used since (a hub call): still in use
                 if kind == "unload" and not self.active:
                     self.engine.unload()
                     log.info("voice model unloaded")
@@ -206,8 +221,8 @@ class Reader:
             except VoiceMissing as e:
                 log.warning(f"read aloud: voice {str(e)!r} not found")
                 self._failed(arg, "voice", "Choose a voice for reading aloud (Settings → Speech)" if str(e) else
-                             "No voice yet: add a recording (a .wav and a .txt of what it says) to the voices folder, "
-                             "or pick a persona model's built-in voice (Settings → Speech)")
+                             "No voice yet: add a recording to the voices folder, or pick a built-in voice "
+                             "(Settings → Speech)")
             except Exception as e:  # the type only: a message could quote the text being read
                 log.error(f"read aloud: {kind} failed ({type(e).__name__})")
                 self._failed(arg, "error", f"Reading aloud failed ({type(e).__name__}) — see the log")
@@ -267,6 +282,11 @@ class Reader:
                         self.engine.sample_rate, float(self.cfg.get("volume", 0.5)),
                         on_piece=lambda n, g=gen, p=pieces: self._showing(g, p, n),
                         on_done=lambda stopped, error=None, g=gen: self._done(g, error))
+                    # kept on after it ends (read at its end); a stand-in speaker only when asked for
+                    try:
+                        player.keep_s = float(self.cfg.get("keep_output_s", playback.KEEP_S if getattr(player, "real", False) else 0))
+                    except (TypeError, ValueError):  # (a hand-edited value that isn't a number: not kept)
+                        player.keep_s = 0.0
                     if self.hold:  # paused before it began
                         player.pause()
                     log.info(f"first sound after {time.monotonic() - t0:.2f}s")
@@ -291,7 +311,7 @@ class Reader:
             chunked = {"on_chunk": lambda a, i=i: (made.append(a), play(i, a))[1]} if streams else {}
             own = {"speed": speed} if speed != 1.0 else {}  # stretched: the engine makes it whole
             started = time.monotonic()
-            audio = self.engine.speak(spoken.money(piece), should_stop=stale, voice=voice, persona_text=persona, **chunked, **own)
+            audio = self.engine.speak(spoken.said(piece), should_stop=stale, voice=voice, persona_text=persona, **chunked, **own)
             if record:  # Reading.piece catches its own failures
                 parts = self.piece_parts
                 record.piece(i, parts[i] if i < len(parts) else None, piece, voice, persona, isinstance(persona, Moody), speed,
@@ -321,7 +341,7 @@ class Reader:
 
     def _showing(self, gen, pieces, n):
         with self.lock:
-            if gen == self.generation:
+            if gen == self.generation and self.active:  # (a late one after the end never shows again)
                 self.part = self.piece_parts[n] if n < len(self.piece_parts) else self.part
                 self.hud("reading", pieces[n][0])
 

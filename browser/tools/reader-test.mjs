@@ -8,20 +8,24 @@
 // "Read this page" from the popup; a site's mood and speed (pace) on every part, read again without
 // one the app refuses; nothing on a site the manifest keeps it off; the popup's Read aloud tab, its Mood and Speed menus;
 // following the reading (highlight, scroll; off by default); a speed or voice changed mid-reading.
-//   node browser/tools/reader-test.mjs [--only=page|follow|change]        (exit 0 = all passed)
+// A mood only for the voice's age (the app's mood_ages): the popup offers only the moods that suit the voice, and a
+// reading never sends one that doesn't (or, refused all the same, reads again without it).
+//   node browser/tools/reader-test.mjs [--only=page|follow|change|stop|age]        (exit 0 = all passed)
 import { createServer } from 'node:https';
 import { createServer as proxyServer } from 'node:http';
 import { execFileSync } from 'node:child_process';
 import { connect, createServer as socketServer } from 'node:net';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { launch, sleep } from './chrome.mjs';
+import { copyHelper, registerHelper } from './native-host.mjs';
 
 const EXT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 // --only=page: everything but following the reading and changes mid-reading; --only=follow: following the
 // reading; --only=change: a choice changed mid-reading; --only=stop: ■ while a choice changes, a reading
-// another started right after (each run within the fast set's 30 s, from backend/tests/test_browser.py and
+// another started right after; --only=age: a mood only for some ages (each run within the fast set's 30 s, from backend/tests/test_browser.py and
 // test_reader_follow.py); none: all
 const GROUP = (process.argv.find(a => a.startsWith('--only=')) || '').slice(7);
 const runs = g => !GROUP || GROUP === g;
@@ -33,24 +37,30 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 // ---------- the stand-in app ----------
 const asked = [];
+const statusAt = [];  // when the page asked the app which part plays
 let readingNow = false, pausedNow = false, partNow = 0, finishedNow = false, idNow = 0, oldApp = false;  // oldApp: answers voices without tags, like the app before 0.3.35
 // (and no moods, no "pace": true, like the app before 0.4.38 / 0.4.48)
 let refusePace = false, refuseMood = false;  // answer a part's pace with "bad pace", a listed mood with "no such mood"
 let slowPersonas = 0;  // ms the app takes to answer "personas" (a busy app)
 let slowStop = 0;  // ms the app takes to answer "stop" (it has stopped; the page hears so late)
+let youngRose = false, refuseAge = false;  // the app's own voice (Rose) Young; refuse a mood as "not for this age" whatever the age
 const MOODS = ['Whisper', 'Angry'];
-function readAnswer(req) {  // as the app checks a part: its voice, its persona, its mood, then its pace
+const MOOD_AGES = { Whisper: ['Adult', 'Old'], Angry: ['Young', 'Adult', 'Old'] };  // as the app's moods.json gates them
+const ageOf = v => (v === 'en-gb-rose' && youngRose ? 'Young' : tagsNow()[v]?.age || 'Adult');  // no age: the app's default
+function readAnswer(req) {  // as the app checks a part: its voice, its persona, its mood, then its pace, then the mood's ages
   for (const part of req.parts || []) {
     if ('voice' in part && !VOICES.some(([v]) => v === part.voice)) return { ok: false, error: 'no such voice' };
     if ('mood' in part && (refuseMood || !MOODS.includes(part.mood))) return { ok: false, error: 'no such mood' };
     if ('pace' in part && (refusePace || !(part.pace >= 0.5 && part.pace <= 2))) return { ok: false, error: 'bad pace' };
+    if ('mood' in part && (refuseAge || !MOOD_AGES[part.mood].includes(ageOf(part.voice || 'en-gb-rose')))) return { ok: false, error: 'mood not for this age' };
   }
   return { ok: true };
 }
 const VOICES = [['en-gb-rose', 'D·[F][British][Rose]'], ['en-gb-edward', '[M][English][Edward]'], ['mine', 'My recording']];
-const TAGS = { 'en-gb-rose': { sex: 'F', default: true, group: 'British', name: 'Rose', mood: null },  // as the app reads them
-  'en-gb-edward': { sex: 'M', default: false, group: 'English', name: 'Edward', mood: null }, mine: {} };
-const sockDir = mkdtempSync('/tmp/wa-');  // short: Unix socket paths are limited to ~100 bytes
+const TAGS = { 'en-gb-rose': { sex: 'F', default: true, group: 'British', name: 'Rose', mood: null, age: 'Adult' },  // as the app reads them
+  'en-gb-edward': { sex: 'M', default: false, group: 'English', name: 'Edward', mood: null, age: 'Adult' }, mine: {} };
+const tagsNow = () => (youngRose ? { ...TAGS, 'en-gb-rose': { ...TAGS['en-gb-rose'], age: 'Young' } } : TAGS);
+const sockDir = mkdtempSync(join(tmpdir(), 'wa-'));  // the run's temp folder: a socket path fits (at most 104 bytes)
 const SOCKET = join(sockDir, 'waudio.sock');
 const fake = socketServer(conn => {
   let data = '';
@@ -59,10 +69,12 @@ const fake = socketServer(conn => {
     if (!data.endsWith('\n')) return;
     const req = JSON.parse(data);
     asked.push(req);
+    if (req.cmd === 'status') statusAt.push(Date.now());
     const answer = {
       hello: { ok: true, api: 1, app: 'TheApp', version: '9.9.9', commands: ['hello', 'read', 'stop', 'status', 'voices', 'personas'] },
-      voices: oldApp ? { ok: true, voice: 'en-gb-rose', voices: VOICES } : { ok: true, voice: 'en-gb-rose', voices: VOICES, tags: TAGS },
-      personas: oldApp ? { ok: true, personas: ['Warm narrator', 'Calm & close'] } : { ok: true, pace: true, personas: ['Warm narrator', 'Calm & close'], moods: MOODS },
+      voices: oldApp ? { ok: true, voice: 'en-gb-rose', voices: VOICES } : { ok: true, voice: 'en-gb-rose', voices: VOICES, tags: tagsNow() },
+      personas: oldApp ? { ok: true, personas: ['Warm narrator', 'Calm & close'] }
+        : { ok: true, pace: true, personas: ['Warm narrator', 'Calm & close'], moods: MOODS, ages: ['Young', 'Adult', 'Old'], mood_ages: MOOD_AGES, default_age: 'Adult' },
       status: { ok: true, reading: readingNow, paused: readingNow && pausedNow, part: readingNow ? partNow : null, id: readingNow ? idNow : null, finished: !readingNow && finishedNow },
       read: readAnswer(req),
       stop: { ok: true },
@@ -85,7 +97,7 @@ const reads = () => asked.filter(r => r.cmd === 'read');
 // HTTPS with a throwaway certificate (the test Chrome ignores certificate errors), reached through a
 // local proxy that tunnels every https address to this server: wikipedia.org is on Chrome's HTTPS-only
 // list, and headless Chrome ignores --host-resolver-rules.
-const certDir = mkdtempSync('/tmp/wa-cert-');
+const certDir = mkdtempSync(join(tmpdir(), 'wa-cert-'));
 execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-subj', '/CN=test',
   '-keyout', join(certDir, 'key.pem'), '-out', join(certDir, 'cert.pem')], { stdio: 'ignore' });
 const LONG = `<!doctype html><title>Long</title><article>${Array.from({ length: 300 }, (_, i) => `<p>${`Paragraph ${i} goes on and on. `.repeat(30)}</p>`).join('')}</article>`;
@@ -120,20 +132,12 @@ const HOST_NAME = /const HOST = "([^"]+)"/.exec(readFileSync(join(EXT, 'waudio.j
 let extId = '';
 const c = await launch(['--ignore-certificate-errors', `--proxy-server=127.0.0.1:${proxy.address().port}`], {
   env: { ...process.env, WAUDIO_SOCKET: SOCKET },
-  before: profile => {  // the real helper and client, copied out of ~/Documents like install.sh does
-    const dir = join(profile, 'helper');
-    mkdirSync(dir);
-    copyFileSync(join(ROOT, 'packaging', 'chrome', 'waudio_native.py'), join(dir, 'waudio_native.py'));
-    copyFileSync(join(ROOT, 'clients', 'python', 'waudio_client.py'), join(dir, 'waudio_client.py'));
-  },
+  before: profile => { copyHelper(profile, ROOT); },  // the real helper and client (native-host.mjs: a HOME of its own)
 });
 let failed = false;
 try {
   extId = await c.load(EXT, { permissions: ['tabs'] });  // the driver finds tabs by address (chrome.tabs.query({ url }))
-  const hosts = join(c.profile, 'NativeMessagingHosts');
-  mkdirSync(hosts, { recursive: true });
-  writeFileSync(join(hosts, `${HOST_NAME}.json`), JSON.stringify({ name: HOST_NAME, description: 'test', path: join(c.profile, 'helper', 'waudio_native.py'),
-    type: 'stdio', allowed_origins: [`chrome-extension://${extId}/`] }));
+  registerHelper(c.profile, HOST_NAME, extId);
   const sw = await c.worker(extId);
 
   if (runs('page')) {  // what is read; ▶, ⏸, ■ and the bookmark; an ordinary site
@@ -229,6 +233,9 @@ try {
     const spotOf = () => c.evaluate(sw, `chrome.storage.local.get('readSpots').then(d => (d.readSpots || {})[${JSON.stringify(page)}]?.index ?? null)`);
     partNow = 2;  // the app is on the third part sent: the page's sixth block (from the fourth)
     check('where it got to is kept as it plays', (await c.until(async () => (await spotOf()) === 5, 5000)) === true, String(await spotOf()));
+    const since = Date.now(); await c.until(async () => statusAt.filter(t => t >= since).length >= 5, 3000);  // 5 asks in at most 3 s: the gaps (< 450 ms each) are the check, not how soon a busy machine gets there
+    const gaps = statusAt.filter(t => t >= since).slice(0, 5).map((t, i, a) => i ? t - a[i - 1] : 0).slice(1);
+    check('while reading, the page asks which part plays about every quarter second (it follows the pill)', gaps.length === 4 && Math.max(...gaps) < 450, JSON.stringify(gaps));
     await click(stopBtn);
     check('■ stops, and the bookmark stays', !!(await c.until(async () => asked.some(r => r.cmd === 'stop') && !readingNow, 3000)) && (await spotOf()) === 5);
     const marked = () => c.evaluate(wiki, `[...document.querySelectorAll('[data-waudio-bookmark]')].map(e => e.textContent.slice(0, 20))`);
@@ -543,6 +550,47 @@ try {
   check('popup with an older app (no moods, no "pace": true): no Mood or Speed menu', same(oldMenus, [true, true]), JSON.stringify(oldMenus));
   oldApp = false;
   }
+  if (runs('age')) {  // a mood the app gives only some ages: never sent for a voice of another age
+  const page = await c.open(at('example.org', '/clocks'));
+  await c.until(() => c.evaluate(page, `!!document.getElementById('waudio-reader')`), 5000);
+  const readWith = async (sites, n) => {
+    await c.evaluate(sw, `chrome.tabs.query({ url: '*://example.org/*' }).then(ts => Promise.all(ts.map(t => chrome.tabs.sendMessage(t.id, { type: 'reader-stop' }).catch(() => null))))`);
+    await c.until(async () => !readingNow, 3000);
+    asked.length = 0;
+    await c.evaluate(sw, `chrome.storage.local.set({ readSites: ${JSON.stringify(sites)} })`);
+    await c.evaluate(sw, `chrome.tabs.query({ url: '*://example.org/clocks' }).then(([t]) => chrome.tabs.sendMessage(t.id, { type: 'reader-read' }))`);
+    await c.until(async () => reads()[n - 1], 8000);
+    await sleep(300);  // no further reading after it
+    return reads().map(r => r.parts[0]);
+  };
+  youngRose = true;  // the app's own voice is Young; Whisper is for Adult and Old voices only
+  let got = await readWith({ 'example.org': { persona: 'Calm & close', mood: 'Whisper', pace: 1.15 } }, 1);
+  check('a mood not for the voice\'s age (the app\'s own voice): not sent, one reading, the persona and speed kept',
+    got.length === 1 && !('mood' in got[0]) && got[0].persona === 'Calm & close' && got[0].pace === 1.15 && readingNow, JSON.stringify(got));
+  got = await readWith({ 'example.org': { voice: 'en-gb-edward', mood: 'Whisper' } }, 1);
+  check('…a voice of an age the mood suits: the mood is sent', got.length === 1 && got[0].mood === 'Whisper' && got[0].voice === 'en-gb-edward', JSON.stringify(got));
+  refuseAge = true;
+  got = await readWith({ 'example.org': { voice: 'en-gb-edward', persona: 'Calm & close', mood: 'Whisper' } }, 2);
+  check('"mood not for this age" all the same: read again without the mood, the voice and persona kept, and it reads',
+    got.length === 2 && got[0].mood === 'Whisper' && !('mood' in got[1]) && got[1].voice === 'en-gb-edward' && got[1].persona === 'Calm & close' && readingNow, JSON.stringify(got));
+  refuseAge = false;
+  await c.evaluate(sw, `chrome.tabs.query({ url: '*://example.org/*' }).then(ts => Promise.all(ts.map(t => chrome.tabs.sendMessage(t.id, { type: 'reader-stop' }).catch(() => null))))`);
+  // the popup: only the moods that suit the chosen voice's age; the site's mood back once the voice suits it
+  await c.evaluate(sw, `chrome.storage.local.set({ readSites: { '': { mood: 'Whisper' } } })`);  // the popup's own tab has no host: ''
+  const pop = await c.open(`chrome-extension://${extId}/popup/popup.html`);
+  await c.evaluate(pop, `document.querySelector('nav [data-tab="read"]')?.click()`);
+  const moodMenu = () => c.evaluate(pop, `[[...document.querySelectorAll('#mood option')].map(o => o.value), document.getElementById('mood').value]`);
+  let menu = await c.until(async () => { const m = await moodMenu(); return m[0].length > 1 && m; }, 5000);
+  check('popup: the app\'s own voice is Young: the Mood menu leaves out Whisper (Adult and Old only) and shows No mood',
+    same(menu, [['', 'Angry'], '']), JSON.stringify(menu));
+  await c.evaluate(pop, `(() => { const el = document.getElementById('voice'); el.value = 'en-gb-edward'; el.dispatchEvent(new Event('change')); })()`);
+  menu = await c.until(async () => { const m = await moodMenu(); return m[0].length > 2 && m; }, 3000);
+  check('popup: an Adult voice chosen: Whisper is offered again, and the site\'s Whisper shows', same(menu, [['', 'Whisper', 'Angry'], 'Whisper']), JSON.stringify(menu));
+  const kept = await c.evaluate(sw, `chrome.storage.local.get('readSites').then(x => x.readSites[''])`);
+  check('popup: the site\'s mood is kept while a voice it doesn\'t suit is chosen', kept?.mood === 'Whisper' && kept?.voice === 'en-gb-edward', JSON.stringify(kept));
+  youngRose = false;
+  await c.evaluate(sw, `chrome.storage.local.set({ readSites: {} })`);
+  }
 } catch (e) {
   failed = true;
   console.log('FAIL  ' + (e.stack || e));
@@ -551,7 +599,7 @@ try {
   server.close();
   proxy.close();
   fake.close();
-  execFileSync('trash', [certDir, sockDir]);
+  if (!process.env.TEST_SCRATCH_RUN) execFileSync('trash', [certDir, sockDir]);  // outside a test run only: inside, the run's folder holds them
 }
 const ok = !failed && results.length > 0 && results.every(Boolean);
 console.log(ok ? `reader checks: ok (${results.length})` : 'reader checks: FAILED');

@@ -5,6 +5,7 @@ keep off, keep_days pruning, file readable by you only, a broken line skipped, u
 
   python3 backend/tests/test_history.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import json, os, stat, sys, tempfile, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

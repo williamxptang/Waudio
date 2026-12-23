@@ -5,11 +5,12 @@ from the block playing; while paused, on ▶; two changes quickly; changed back;
 
   python3 backend/tests/test_reader_change.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 # needs: node, chrome
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_reader_follow import reads_aloud
+from reader_kit import reads_aloud
 
 reads_aloud("change")
 print("reader change checks: ok")

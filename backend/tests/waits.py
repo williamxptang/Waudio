@@ -23,6 +23,13 @@ def realtime(what):
     return True
 
 
+def in_time(seconds, limit, what):
+    """A real-time bound (seconds < limit) checked where the machine keeps time; elsewhere said and skipped
+    (realtime()): a busy machine's slowness never passes for the code's, nor fails it."""
+    if realtime(what):
+        assert seconds < limit, f"{what}: {seconds:.3f} s, the bound {limit:g} s"
+
+
 def wait_until(cond, timeout=TIMEOUT_S, what="it"):
     """Poll cond() every 10 ms: its (true) value as soon as it has one, or the check fails after
     timeout seconds."""

@@ -39,11 +39,15 @@
     say(line)                       one whole line to the app shell (stdout); no-op meaning elsewhere
     screen_locked() -> bool|None    is the lock screen up
     hud(state, detail="")           floating pill: listening / live / transcribing / done / preview /
-                                    reading (the sentence being read) / hide (no-op where the
+                                    reading (the sentence being read) / notice (a message: why a
+                                    dictation failed, where its text went) / ended (the work behind
+                                    the pill is over) / hide (no-op where the
                                     platform has none)
     pill_style(pill, theme)         the pill's settings ([pill] enabled, opacity, scale, position, spot) + ui.theme
     pill_level(level)               the microphone's loudness 0..1 for the pill's bars (a number only)
     pill_mic(name) / pill_hint(text)  the microphone's name / a note of ours ("Esc again to cancel") in the pill
+    pill_note(text)                 a message in the pill's hint row while dictating (two lines, not read out)
+    announce(text)                  a message for VoiceOver only (while reading aloud)
     pill_place(on)                  placing mode: the pill shown and draggable; drops come back as host command pill_spot
     prepare_tray()                  anything needed before the tray icon runs (main thread)
     tray_tint(icon, on)             let the OS tint the tray image to suit the menu bar, or not (main thread)
@@ -54,11 +58,15 @@
     ax_works() -> bool|None         (optional) one real Accessibility read: False = typing would vanish
     worker_crash_report(since) -> Path|None  (optional) the OS's newest crash report of a model worker since then
     ask_restart(text) -> bool       a dialog offering a restart now (True) or later
+    ask_owner(title, text, timeout_s, remember=None) -> bool|"remember"  (optional) the owner's Allow / Deny for a
+                                    program's ask (a session grant, a plugin's action); Deny by default, no answer is
+                                    No; remember: a third button's label, answered "remember" (a platform's may take
+                                    only the first three: Allow is then once); none: every ask is No
     free_memory_gb() -> float|None  memory a model could load into (Run checks, the model switch)
     speak_audio(text) -> audio      the OS's own voice speaking text, 16 kHz float32 (the model test)
     chrome_bridge() -> (bool, bool) Chrome's read-aloud bridge registered; its helper there
     open_permission(name)           open the OS page where that permission is granted
-    pick_folder(start) -> str|None  native folder picker
+    pick_folder(start, prompt) -> str|None  native folder picker
     app_path() -> str | None        the installed app, if started through it
     login_item(enable=None) -> bool  query or set start-at-login
     open_path(path)                 open a file or URL in the default app
@@ -70,6 +78,10 @@
                                     "read" gets the text of `WAUDIO_READ` — macOS Services)
     log_dir() -> Path
     data_dir() -> Path              where your data is kept (the dictation history)
+    secret(name) -> str|None        a key the hub keeps for a backend (macOS: the login keychain); set_secret(name, value)
+    wbridge_folder() -> Path        (optional) Wbridge's own folder (admin-token, stopped); none: nothing is read
+    wbridge_start_argv(uid, label) -> list  (optional) the command that starts its watchdog now; none: the app says
+                                    plainly that starting it from here isn't available
     api_dir() -> Path               where the Waudio API's socket is (macOS: the app group's folder)
     safari_extension() -> bool|None the app's Safari extension on / off / not known
     open_safari_extension()         Safari's extension settings at it

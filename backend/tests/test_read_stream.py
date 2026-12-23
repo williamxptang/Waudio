@@ -8,6 +8,7 @@ output device that plays in real time. Each check builds its own reader and engi
 
   python3 backend/tests/test_read_stream.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import sys, tempfile, threading, time
 from pathlib import Path
 import numpy as np
@@ -120,6 +121,8 @@ class FakeBreeze:
         whole = voice(2.0) * {"quiet": 0.5, "low": 0.085, "hushed": 0.014, "faint": 0.0035}.get(text, 1.0)
         if text == "breath":                                    # a soft lead-in (-51 dBFS) before the words
             whole[:n] *= 0.02
+        if text == "eases":                                     # clear speech, but its first chunk 20 dB softer
+            whole[:n] *= 0.1
         for k, i in enumerate(range(0, len(whole), n)):
             if self.stop_after is not None and k >= self.stop_after:
                 return
@@ -267,13 +270,23 @@ def the_player_notes_when_it_runs_dry():
         assert any("waited" in m for m in notes) == logged, (gap, notes)
 
 
-def a_stop_ends_a_streamed_sentence_within_a_chunk():
-    e = breeze_engine(); got = []
-    asked = {"n": 0}
-    def stop():
-        asked["n"] += 1; return asked["n"] > 2
-    e.speak("first", should_stop=stop, persona_text="", on_chunk=got.append)
-    assert 1 <= len(got) <= 3, len(got)
+def a_stop_ends_a_streamed_sentence_within_a_chunk_and_leaves_the_voices_loudness_alone():
+    """A stop is heard within a chunk; a sentence stopped after its soft first words does not set the voice's loudness
+    (those words alone are not it), so the next reading is not turned up by them."""
+    rows = (  # (the text, how many times it is asked before it stops, whether the level after it is checked)
+        ("first", 2, False),
+        ("eases", 1, True),
+    )
+    assert rows
+    for text, asks, level in rows:
+        e = breeze_engine(); got = []
+        asked = {"n": 0}
+        def stop():
+            asked["n"] += 1; return asked["n"] > asks
+        e.speak(text, should_stop=stop, persona_text="", on_chunk=got.append)
+        assert 1 <= len(got) <= 3, (text, len(got))
+        if level:
+            assert abs(heard(e, "first") - tts.LEVEL_DB) < 1.0
 
 
 def another_reading_speed_is_made_whole():
@@ -312,7 +325,7 @@ a_voices_gain_starts_again_when_the_model_unloads()
 no_chunk_of_a_stopped_reading_reaches_the_player()
 if realtime("a wait for the next sound longer than DRY_S is logged, shorter ones not"):
     the_player_notes_when_it_runs_dry()
-a_stop_ends_a_streamed_sentence_within_a_chunk()
+a_stop_ends_a_streamed_sentence_within_a_chunk_and_leaves_the_voices_loudness_alone()
 another_reading_speed_is_made_whole()
 a_part_with_its_own_speed_is_made_whole_at_that_speed_times_the_reading_speed()
 the_reader_hands_each_part_its_own_speed()

@@ -2,10 +2,12 @@
 """While dictating, with a fake microphone on a copy of config.example.toml: the pill gets the
 microphone's name and its level about every 80 ms (none with the waveform or the pill off, none once
 it stops), the pill's settings name the dictation shortcut for its Stop hint, and Esc cancels a
-dictation (kept in History) — at once while it is short, only on a second Esc once it is long.
+dictation — at once while it is short, only on a second Esc once it is long; a dictation that ends in a failure
+says why in the pill. (The pill's messages with dictations under way: test_pill_messages.py.)
 
   python3 backend/tests/test_dictation_pill.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import shutil, sys, tempfile, threading, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -19,10 +21,21 @@ import numpy as np
 osd = A.osd
 sent = []
 osd.play = lambda *a: None
-osd.hud = lambda s, d="": sent.append(("hud", s))
+# never your keyboard or clipboard: the dictations below type, paste and copy "Some words" into the app in front
+typed = []
+osd.type_text = lambda t: typed.append(t)
+osd.delete_back = lambda n: typed.append(-n)
+osd.paste = lambda t: typed.append(t)
+osd.copy_text = lambda t: typed.append(t)
+osd.clipboard_save = lambda: None
+osd.clipboard_restore = lambda *a: None
+osd.text_before_cursor = lambda: ""
+osd.hud = lambda s, d="": sent.append(("hud", (s, d)))
 osd.pill_level = lambda v: sent.append(("level", v))
 osd.pill_mic = lambda n: sent.append(("mic", n))
 osd.pill_hint = lambda t: sent.append(("hint", t))
+osd.pill_note = lambda t: sent.append(("note", t))
+osd.announce = lambda t: sent.append(("announce", t))
 osd.pill_style = lambda p, theme: sent.append(("style", p))
 osd.output_muted = lambda m=None: False
 osd.output_playing = lambda: False
@@ -31,13 +44,22 @@ osd.focused_field = lambda: "text"
 
 class FakeRec:
     active, device, length = False, "Test Mic", 0.0
-    def start(self): self.active = True
+    healthy, broken = True, False  # the microphone unplugged / failing to start, when a check says so
+    on_start = None  # something else happening just as the microphone starts
+    def start(self):
+        if FakeRec.on_start:  # while it opens, as the real one: not active until it is open (or failed)
+            FakeRec.on_start()
+        if FakeRec.broken:
+            raise OSError("no input device")
+        self.active = True
+    def switch(self): return "Other Mic"
+    audio = np.zeros(int(1.5 * 16000), np.float32)  # silence, unless a check gives it speech
     def stop(self):
         self.active = False
-        return np.zeros(int(1.5 * 16000), np.float32)
+        return self.audio
     def take_level(self): return 0.5
     def seconds(self): return self.length
-    def health(self): return True, ""
+    def health(self): return (True, "") if FakeRec.healthy else (False, "unplugged")
     def position(self): return 0
     def snapshot(self): return np.zeros(0, np.float32)
 
@@ -78,8 +100,7 @@ assert style and style[-1]["stop_key"] == a.shortcut_label() and style[-1]["stop
 
 # Esc: a short dictation is cancelled at once, a long one only by a second Esc within 2 s
 cancelled = lambda: wait_until(lambda: not a.recorder.active, what="Esc to cancel it")
-fresh(length=5); kept = len(a.history); a.user_key("escape"); cancelled()
-wait_until(lambda: len(a.history) == kept + 1, what="the cancelled dictation in History")
+fresh(length=5); a.user_key("escape"); cancelled()
 fresh(length=40); a.user_key("escape"); nothing_more_for(0.2)
 assert a.recorder.active and ("hint", "Esc again to cancel") in sent, sent
 a.user_key("escape"); cancelled()
@@ -103,5 +124,13 @@ def press(code, repeat):
     assert hook(Quartz.kCGEventKeyDown, e) is not None, "the key was swallowed"
 press(53, False); press(53, True); press(53, True); press(51, True)
 assert heard == ["escape", None], heard
+
+# a dictation that ends in a failure says why in the pill itself (a notice it shows, then fades),
+# never a pill that just disappears, the message only in the closed menu-bar menu
+pill = lambda: [v for k, v in sent if k == "hud"]
+a.cfg["dictation"]["typing"] = "end"  # the silent recording below ends in the dictation's own stop
+fresh(); a.stop()
+assert pill() and pill()[-1] == ("notice", "Didn't catch anything"), pill()
+assert a.status_text() == "Didn't catch anything"  # the menu says it too
 print("dictation pill: ok")
 a.server.stop()

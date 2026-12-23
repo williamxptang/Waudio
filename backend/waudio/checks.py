@@ -148,9 +148,12 @@ def check_model_test(app):
 
 def check_microphone(app):
     from .input import microphone
-    if not app.mic_lock.acquire(blocking=False):  # a dictation is starting right now
+    got = app.claim_mic(lambda: app.mic_lock.acquire(blocking=False))  # (in one step with a plugin's lease)
+    if isinstance(got, str):
+        return [result("microphone", "Microphone", YELLOW, f"Skipped: {got} has the microphone — run the checks again")]
+    if not got:  # a dictation is starting right now
         return [result("microphone", "Microphone", YELLOW, "Skipped: you were dictating — run the checks again")]
-    try:  # held for the whole second: a dictation can't start meanwhile (App._start)
+    try:  # held for the whole second: a dictation can't start meanwhile (App._start), nor a plugin take it alone
         if app.recorder.active or app.recording_voice:
             return [result("microphone", "Microphone", YELLOW, "Skipped: the microphone was in use — run the checks again")]
         name, peak = microphone.probe(1.0)

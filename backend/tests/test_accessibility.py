@@ -8,6 +8,7 @@ as before.
 
   python3 backend/tests/test_accessibility.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import shutil, sys, tempfile, threading, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -61,7 +62,7 @@ class R:
 
 class FakeEngine:
     loaded = True; loaded_model = "x"
-    def transcribe(self, a, language=None, prefix="", strict=False, draft=""): return R("hello there")
+    def transcribe(self, a, language=None, prefix="", strict=False, draft="", should_cancel=None): return R("hello there")
     def rollback(self, raw, n=5): return ""
     def load(self): pass
 
@@ -76,7 +77,7 @@ a.start_keyboard = lambda: None  # waking makes a new key listener: not in a tes
 a.cfg["engine"]["follow_keyboard"] = False
 a.cfg["audio"]["vad"] = False
 notes = []
-a.notify = notes.append
+a.notify = lambda m, **kw: notes.append(m)
 threading.Thread(target=a.worker, daemon=True).start()
 
 
@@ -123,6 +124,43 @@ def a_live_dictation_ends_where_it_is_when_accessibility_dies():
     ax["works"] = True
 
 
+def the_accessibility_end_says_in_history_only_when_history_has_it():
+    """Live dictation, Accessibility dies: the message says the text is in History only if History on disk got it
+    (not with History off)."""
+    a.cfg["dictation"]["typing"] = "instant"
+    rows = [(True, True), (False, False)]  # History on / off -> the message says "in History"
+    assert rows
+    for keep, said in rows:
+        a.cfg["history"]["keep"] = keep
+        ax["works"] = True; notes.clear(); calls.clear()
+        a.toggle()
+        wait_until(lambda: ("type", "hello there ") in calls, what="the first words typed")
+        ax["works"] = False
+        wait_until(lambda: not a.recorder.active, timeout=3, what="the live dictation to end")
+        finished()
+        ended = [n for n in notes if "the dictation ended" in n]
+        assert len(ended) == 1 and ("the text is in History" in ended[0]) == said, (keep, notes)
+    a.cfg["history"]["keep"] = True; ax["works"] = True
+
+
+def the_accessibility_end_with_a_failing_microphone_says_what_history_got():
+    """Accessibility dies mid-dictation and the microphone then fails to close: the words typed are in History, and
+    the message says so."""
+    a.cfg["dictation"]["typing"] = "instant"; a.cfg["history"]["keep"] = True
+    ax["works"] = True; notes.clear(); calls.clear()
+    a.toggle()
+    wait_until(lambda: ("type", "hello there ") in calls, what="the first words typed")
+    real_stop = FakeRec.stop
+    def broken(self):
+        FakeRec.stop = real_stop; self.active = False; raise OSError("the microphone went away")
+    FakeRec.stop = broken; ax["works"] = False
+    wait_until(lambda: not a.recorder.active and [n for n in notes if "the dictation ended" in n], timeout=3,
+               what="the live dictation to end")
+    finished(); ax["works"] = True
+    ended = [n for n in notes if "the dictation ended" in n]
+    assert ended and "the text is in History" in ended[-1], notes
+
+
 def a_stale_end_leaves_a_newer_dictation_alone():
     """The live watcher's check can be half a second old: ending the dictation it saw never ends a newer one."""
     a.cfg["dictation"]["typing"] = "instant"
@@ -130,7 +168,7 @@ def a_stale_end_leaves_a_newer_dictation_alone():
     a.toggle(); old = a.session; a.cancel(); finished()
     a.toggle(); assert a.session != old
     assert a.cancel(keep_audio=True, session=old) is False and a.recorder.active
-    assert a.cancel(session=a.session) is True and not a.recorder.active
+    assert a.cancel(session=a.session) in ("kept", "stopped") and not a.recorder.active
     finished()
 
 
@@ -171,6 +209,8 @@ def accessibility_not_allowed_asks_for_the_permission_as_before():
 a_dictation_does_not_start_when_accessibility_is_dead()
 a_finished_dictation_is_copied_not_pasted_when_accessibility_died()
 a_live_dictation_ends_where_it_is_when_accessibility_dies()
+the_accessibility_end_says_in_history_only_when_history_has_it()
+the_accessibility_end_with_a_failing_microphone_says_what_history_got()
 a_stale_end_leaves_a_newer_dictation_alone()
 waking_says_when_accessibility_died()
 run_checks_shows_accessibility_ticked_but_dead()

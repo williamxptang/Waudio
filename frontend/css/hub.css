@@ -1,0 +1,108 @@
+/* The hub's pages (Model → where it runs; LLM; Hub; Plugins): the route line and its few companions.
+   Only the house tokens (tokens.css); the route line is the one new element on these pages. */
+
+/* the route line: stations on one steel line, in the order calls go */
+.route { display: flex; align-items: flex-start; padding: 6px 2px 2px; overflow-x: auto; }
+.route-stop { position: relative; display: flex; flex-direction: column; align-items: flex-start; min-width: 118px; padding-right: 18px; }
+.route-stop::before { /* the line to the next station */
+  content: ''; position: absolute; top: 7px; left: 14px; right: 0; height: 2px; background: var(--accent);
+}
+.route-stop:last-child::before { display: none; }
+.route-stop:last-child { padding-right: 0; }
+.route.no-fallback .route-stop:first-child::before {
+  background: repeating-linear-gradient(90deg, var(--accent-line) 0 5px, transparent 5px 9px);
+}
+.route.no-fallback .route-stop + .route-stop { opacity: 0.45; }
+.route-pip { position: relative; z-index: 1; width: 16px; height: 16px; border-radius: 999px; border: 2px solid var(--accent); background: var(--bg-elev); }
+.route-stop:first-child .route-pip { background: var(--accent); }
+.route-stop.err .route-pip { border-color: var(--err); }
+.route-stop.err:first-child .route-pip { background: var(--err); }
+.route-stop.warn .route-pip { border-color: var(--warn); }
+.route-stop.warn:first-child .route-pip { background: var(--warn); }
+.route-name { margin-top: 6px; font-size: 13px; font-weight: 600; color: var(--fg); }
+.route-model { font-family: var(--mono); font-size: 11px; color: var(--fg-dim); }
+.route-word { margin-top: 2px; font-size: 12px; color: var(--fg-muted); }
+.route-stop.pass .route-word { color: var(--pass); }
+.route-stop.warn .route-word { color: var(--warn); }
+.route-stop.err .route-word { color: var(--err); }
+.route-empty { font-size: 13px; color: var(--fg-dim); padding: 4px 0; }
+
+/* a route being edited: its stops in order, each with move / remove */
+.route-edit { display: flex; flex-direction: column; gap: 6px; }
+.route-edit-row { display: flex; align-items: center; gap: 8px; }
+.route-edit-row .route-edit-name { min-width: 160px; font-size: 13px; }
+.route-edit-row .route-edit-name code { font-family: var(--mono); font-size: 11.5px; color: var(--fg-dim); }
+
+/* a plain sentence about a machine's state, its tone a coloured lead dot */
+.state-line { display: flex; align-items: baseline; gap: 8px; font-size: 13px; color: var(--fg-muted); }
+.state-line::before { content: ''; flex: none; width: 7px; height: 7px; border-radius: 999px; background: var(--fg-faint); transform: translateY(-1px); }
+.state-line.pass::before { background: var(--pass); }
+.state-line.warn::before { background: var(--warn); }
+.state-line.err::before { background: var(--err); }
+.state-line + .state-line { margin-top: 4px; }
+
+/* small tables of facts (the model server's engines, calls, callers): text, not JSON */
+.facts { width: 100%; border-collapse: collapse; font-size: 13px; }
+.facts th { text-align: left; font-weight: 500; color: var(--fg-dim); padding: 4px 10px 6px 0; border-bottom: 1px solid var(--line-soft); }
+.facts td { padding: 6px 10px 6px 0; border-bottom: 1px solid var(--line-soft); color: var(--fg); vertical-align: top; }
+.facts tr:last-child td { border-bottom: none; }
+.facts .num { font-variant-numeric: tabular-nums; text-align: right; }
+.facts code { font-family: var(--mono); font-size: 11.5px; color: var(--fg-muted); }
+
+/* a token or a key shown once: the value in mono, its copy button beside it */
+.once { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-radius: var(--r-sm); background: var(--accent-soft); }
+.once code { font-family: var(--mono); font-size: 12px; color: var(--fg); word-break: break-all; flex: 1; }
+.fingerprint { font-family: var(--mono); font-size: 12px; color: var(--fg); word-break: break-all; -webkit-user-select: text; user-select: text; }  /* to compare with what the install said */
+
+/* the answer to the LLM section's question */
+.answer { margin-top: 8px; padding: 10px 12px; border-left: 2px solid var(--accent); background: var(--bg-elev); font-size: 13.5px; line-height: 1.5; white-space: pre-wrap; }
+.answer-meta { margin-top: 4px; font-size: 12px; color: var(--fg-dim); }
+
+/* the Needs attention list */
+.attention { display: flex; flex-direction: column; gap: 10px; }
+.attention-item { display: flex; flex-direction: column; gap: 2px; }
+.attention-what { font-size: 13.5px; color: var(--fg); }
+.attention-fix { font-size: 12.5px; color: var(--fg-muted); }
+
+/* a plugin: its name and state, then its rows */
+.plugin-h { display: flex; align-items: baseline; gap: 10px; }
+.plugin-name { font-size: 15px; font-weight: 600; }
+.plugin-desc { font-size: 13px; color: var(--fg-muted); margin: 2px 0 6px; }
+.progress { height: 4px; border-radius: 999px; background: var(--line-soft); overflow: hidden; margin-top: 6px; }
+.progress > span { display: block; height: 100%; background: var(--accent); transition: width var(--dur-fast) var(--ease); }
+.progress.unknown > span { width: 30%; animation: progress-slide 1.4s var(--ease) infinite; }
+@keyframes progress-slide { from { transform: translateX(-100%); } to { transform: translateX(340%); } }
+@media (prefers-reduced-motion: reduce) { .progress.unknown > span { animation: none; width: 100%; opacity: 0.4; } }
+
+/* the hub's address and key fields: long enough for a whole address */
+.opt-group .input.code { width: 260px; max-width: 100%; }
+/* a row of choices (what a caller may use) */
+.checks { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 8px; font-size: 13px; color: var(--fg); }
+.checks label { display: inline-flex; align-items: center; gap: 6px; }
+
+/* Wbridge's one button (Start / Restart …) with its ▾ menu, and the rows of its services and models */
+.wb-split { position: relative; }
+.wb-split .wb-caret { margin-left: -6px; padding-left: 8px; padding-right: 8px; }
+.wb-menu { position: absolute; right: 0; top: calc(100% + 4px); z-index: 5; display: flex; flex-direction: column; gap: 2px; min-width: 150px; padding: 4px;
+  background: var(--bg-elev, var(--bg)); border: 1px solid var(--line, #ccc); border-radius: 8px; box-shadow: 0 6px 20px rgba(0, 0, 0, .15); }
+.wb-menu[hidden], .wb .state-line[hidden] { display: none; }
+.wb-menu .btn { justify-content: flex-start; }
+.llm-tabs { flex-wrap: wrap; }
+.field:has(> .llm-tabs) { border-bottom: 0; padding-bottom: 16px; }  /* the tabs stand alone: no line drawn against the first card */
+.wb-row { display: flex; flex-direction: column; gap: 4px; }
+.wb-row .route-edit-row { flex-wrap: wrap; }  /* narrow: the boxes go to a second line rather than clip */
+.wb-row .route-edit-row .input { min-width: 100px; }
+.wb-row .route-edit-row .route-edit-name { flex: 1; }
+.wb-row .route-edit-name .field-desc { display: block; }
+.wb-row .route-edit-name .code { padding: 1px 6px; margin-left: 4px; }  /* (beside its name, clear of the line under it) */
+.wb-row .opt-note { margin: 0; }
+
+/* a folded group: its title opens it */
+.fold > summary { cursor: pointer; padding-bottom: 12px; }
+.fold[open] > summary { padding-bottom: 2px; }
+.fold-note { text-transform: none; letter-spacing: 0; font-weight: 500; color: var(--warn); }  /* what is in it that needs a look */
+/* a caller's limits, under its row */
+.limits-row { flex-wrap: wrap; font-size: 13px; }
+.limits td .opt-note { margin: 6px 0 0; }
+.facts tr:has(+ .limits:not([hidden])) td { border-bottom: none; }  /* one row with its limits */
+.facts td .btn.sm { padding-top: 1px; padding-bottom: 1px; }  /* level with its row's words */

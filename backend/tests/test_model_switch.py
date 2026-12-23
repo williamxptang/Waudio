@@ -8,6 +8,7 @@ builds its own app on a config copy.
 
   python3 backend/tests/test_model_switch.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import json, shutil, struct, sys, tempfile, threading, tomllib
 from pathlib import Path
 import numpy as np

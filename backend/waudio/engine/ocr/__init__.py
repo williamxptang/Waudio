@@ -27,12 +27,12 @@ MODEL_NAME = re.compile(r"^\s*model_name:\s*['\"]?([\w.\-]+)", re.M)
 LAYOUT = "onnx/layout-PP-DocLayoutV3"
 DET, REC = "onnx/6-PP-OCRv6_small_det", "onnx/6-PP-OCRv6_small_rec"
 SETUPS = {
-    "glm": {"reader": "GLM-OCR/GLM-OCR-mlx-4bit", "family": "GLM-OCR",
+    "glm": {"name": "GLM-OCR 4-bit", "reader": "GLM-OCR/GLM-OCR-mlx-4bit", "family": "GLM-OCR",
             "note": "GLM-OCR 4-bit block by block, with the levers (Mac, M1): 88 %, 3.9 s a page"},
-    "paddle-vl": {"reader": "PaddleOCR-VL-1.5/PaddleOCR-VL-1.5-mlx-int8", "family": "PaddleOCR-VL",
+    "paddle-vl": {"name": "PaddleOCR-VL-1.5 int8", "reader": "PaddleOCR-VL-1.5/PaddleOCR-VL-1.5-mlx-int8", "family": "PaddleOCR-VL",
                   "note": "PaddleOCR-VL-1.5 int8 block by block, with the levers (for comparison): 83 %, 4.6 s a page"},
-    "ppocr": {"reader": None, "note": "PP-OCRv6 small, CPU only (Pi): 80 %, 0.5 s a page"},
-    "custom": {"reader": None, "note": "the page reader chosen on Settings → Model → OCR (Custom)"},
+    "ppocr": {"name": "PP-OCRv6 small", "reader": None, "note": "PP-OCRv6 small, CPU only (Pi): 80 %, 0.5 s a page"},
+    "custom": {"name": "", "reader": None, "note": "the page reader chosen on Settings → Model → OCR (Custom)"},
 }
 # Settings → Model → OCR → Performance: each level is a setup (and a route), measured on 51 pages (M5)
 LEVELS = {
@@ -172,3 +172,11 @@ def describe(folder):
 def scan(root, depth=3):
     """OCR model folders under root (itself included), nearest first."""
     return models.scan(root, depth, look=describe)
+
+
+def page_text(page):
+    """A page result (page.py) -> {"text": its blocks' text in reading order, "blocks": [{label, kind, text}]}: what
+    the model server's front door and the Mac's hub hand out."""
+    blocks = [{"label": b.get("label"), "kind": b.get("kind"), "text": b.get("text", "")}
+              for b in (page.get("blocks") if isinstance(page, dict) else page) or [] if isinstance(b, dict)]
+    return {"text": "\n\n".join(b["text"] for b in blocks if b["text"]), "blocks": blocks}

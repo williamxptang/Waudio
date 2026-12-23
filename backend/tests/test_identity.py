@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """The app's name and bundle id are written in one place, backend/waudio/__init__.py, and its
 version in VERSION: no copy of them (or of the old name) in the code anywhere else in the repo. Comments, docstrings
-and the .md files are prose and may say the name; strings, plists and scripts may not.
+and the .md files are prose and may say the name; strings, plists and scripts may not. One exception: the model
+server's contract (backend/waudio/modelserver/contract.json, and the hub's copy, hub/server_contract.json) writes its
+header names out as fixed strings, so a renamed app or server keeps the names its callers know; only those lines, and
+nothing else in those files.
 
   python3 backend/tests/test_identity.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import ast, re, subprocess, sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
@@ -23,6 +27,7 @@ CHECKED_COPIES = [
     ("clients/js/waudio.js", r'^  const HOST = "([^"]*)";', f"com.{waudio.NAME.lower()}.read"),  # install.sh's HOST_ID
     ("browser/waudio.js", r'^  const APP = "([^"]*)";', waudio.NAME),  # the extension's copy of the JS client (test_browser.py)
     ("browser/waudio.js", r'^  const HOST = "([^"]*)";', f"com.{waudio.NAME.lower()}.read"),
+    ("browser/core/parts.js", r"^export const HOST = '([^']*)';", f"com.{waudio.NAME.lower()}.read"),  # the parts' link
     ("browser/manifest.json", r'^  "name": "([^"]*) for Chrome",', waudio.NAME),  # Chrome reads only its manifest
     ("browser/manifest.json", r'^  "version": "([^"]*)",', waudio.VERSION),
     ("publish/overlay/browser/manifest.json", r'^  "name": "([^"]*) for Chrome",', waudio.NAME),  # the public extension's
@@ -45,12 +50,27 @@ def code_lines(path, text):
         text = re.sub(r"<!--.*?-->", lambda m: "\n" * m.group().count("\n"), text, flags=re.S)
     out = []
     for i, line in enumerate(text.splitlines(), 1):
-        if path.suffix in (".js", ".swift", ".css"):
+        if path.suffix in (".js", ".mjs", ".swift", ".css"):
             line = re.sub(r"(^|[^:])//.*$", r"\1", line)
         elif path.suffix in (".sh", ".toml", "") or path.name.endswith(".py.in"):
             line = re.sub(r"(^|\s)#.*$", "", line)
         out.append((i, line))
     return out
+
+
+# The model server's contract: its header names are fixed strings that stay when the app is renamed (contract.py).
+# Only a header's own "name" line may hold the name: that line whole, and only for the three headers named; anything else
+# there (another word on the line, another header, another line) is a copy as usual.
+CONTRACT = "backend/waudio/modelserver/contract.json"
+CONTRACTS = (CONTRACT, "backend/waudio/hub/server_contract.json")  # the server's contract and the hub's copy
+FIXED_NAME = re.compile(r'      "name": "X-' + re.escape(waudio.NAME) + r'-(Wait|Priority|State)",')
+
+
+def fixed_lines(rel, text):
+    """The line numbers of the contract's fixed header names (none in any other file)."""
+    if rel not in CONTRACTS:
+        return set()
+    return {i for i, line in enumerate(text.splitlines(), 1) if FIXED_NAME.fullmatch(line)}
 
 
 def copies():
@@ -67,10 +87,19 @@ def copies():
             continue
         checked += 1
         lines = python_strings(text) if path.suffix == ".py" else code_lines(path, text)
-        allowed = copy_lines(rel, text)  # a checked copy's own line is allowed
+        allowed = copy_lines(rel, text) | fixed_lines(rel, text)  # a checked copy's own line, the contract's names
         lines = [(n, s) for n, s in lines if n not in allowed]
-        found += [f"{rel}:{n}: {w!r}" for n, s in lines for w in WORDS if w in s]
+        found += [f"{rel}:{n}: {w!r}" for n, s in lines for w in WORDS if written(w, s)]
     return checked, found
+
+
+# The version counts only as a version of its own: not a dependency's floor that happens to be the same
+# number ("sounddevice>=0.5.5" when the app is at 0.5.5), nor part of a longer number ("10.5.5", "0.5.50").
+VERSION_ALONE = re.compile(r"(?<![\w.<>=~!])" + re.escape(waudio.VERSION) + r"(?![\w.])")
+
+
+def written(word, line):
+    return bool(VERSION_ALONE.search(line)) if word == waudio.VERSION else word in line
 
 
 def copy_lines(rel, text):
@@ -88,6 +117,8 @@ def checked_copies_match_the_source():
     for rel, pattern, want in CHECKED_COPIES:
         if rel.startswith("publish/") and not (ROOT / rel).exists():
             continue  # the public copy has no publish/ folder (it is what publish/ makes)
+        if rel.startswith("browser/core/") and not (ROOT / "publish").exists():
+            continue  # nor the plugin parts' runtime (publish/export.py leaves it out)
         values = [m.group(1) for line in (ROOT / rel).read_text().splitlines() if (m := re.match(pattern, line))]
         assert values == [want], f"{rel}: {values} should be [{want!r}]"
 
@@ -107,7 +138,22 @@ def the_scan_finds_a_copy():
         == [f'const a = "{waudio.NAME}"; ']
 
 
+def only_the_contracts_header_names_may_spell_the_name():
+    """The contract's header lines are let through; the same name elsewhere in it, or in another file, is not."""
+    head = f'      "name": "X-{waudio.NAME}-Wait",'
+    text = "\n".join([head,
+                      f'    "about": "the {waudio.NAME} server",',  # another line
+                      f'      "name": "X-{waudio.NAME}-Wait", "means": "{waudio.NAME}",',  # more on the line
+                      f'      "name": "X-{waudio.NAME}-Other",'])  # another header
+    assert fixed_lines(CONTRACT, text) == {1}
+    assert fixed_lines("backend/waudio/other.json", text) == set()
+    for rel in CONTRACTS:
+        real = (ROOT / rel).read_text()
+        assert len(fixed_lines(rel, real)) == 3, f"{rel}: the contract's three fixed header names (wait, priority, state)"
+
+
 the_scan_finds_a_copy()
+only_the_contracts_header_names_may_spell_the_name()
 checked_copies_match_the_source()
 nothing_but_init_names_the_app()
 print("identity checks: ok")

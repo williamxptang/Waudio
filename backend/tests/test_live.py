@@ -9,7 +9,9 @@ three benchmark clips per set are joined with 1.2 s pauses at a normal mic level
 were corrected as the pauses came (before the end); the result matches transcribing each clip in
 one go; and editing stops when the user types or switches apps.
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import sys, tempfile, time
+from waits import wait_until
 from pathlib import Path
 
 import numpy as np
@@ -436,11 +438,45 @@ def main():
     sys.path.insert(0, str(ASR_TEST))
     import bench
     engine = Engine(config.load()["engine"] | {"language": "auto", "script": "as_is", "hotwords": []})
+    before = children()  # (None without psutil: the check below is then skipped)
     engine.load()
+    try:
+        real(engine)
+    finally:
+        engine.unload()  # the model's worker ends with the check, not at the process's exit (the runner counts what is left)
+    if before is None:
+        print("note: psutil is not installed: the check that the model's worker ended was skipped")
+    else:  # only what the engine started: a child this process had before it loaded is not its worker
+        assert wait_until(lambda: not ({p.pid for p in children()} - {p.pid for p in before}),
+                          what="the model's worker (and its helpers) to end")
+    print("live checks: ok")
+
+
+def children():
+    """The processes this one started that still run (zombies not counted); None without psutil."""
+    try:
+        import psutil
+    except ImportError:
+        return None
+    out = []
+    for p in psutil.Process().children(recursive=True):
+        try:
+            if p.status() != psutil.STATUS_ZOMBIE:
+                out.append(p)
+        except psutil.Error:
+            pass
+    return out
+
+
+def real(engine):
+    import bench
     with tempfile.TemporaryDirectory() as tmp:
         modes = [("instant", True), ("instant", False), ("steady", True)]
-        for (name, rel, col, _), (mode, rb) in [(st, m) for st in bench.SETS for m in modes]:
+        runs = [(st, m) for st in bench.SETS for m in modes]
+        assert runs
+        for (name, rel, col, _), (mode, rb) in runs:
             audio, clips = clips_audio(name, rel, col, tmp)
+            assert clips, name
             for c in clips:  # real speech, spoken quietly (-40 dBFS RMS) in a quiet room, still counts as speech
                 quiet = np.concatenate([np.zeros(SR, np.float32), c / np.sqrt(np.mean(c ** 2)) * 10 ** (-40 / 20)])
                 quiet += np.random.default_rng(5).normal(0, 0.0005, len(quiet)).astype(np.float32)
@@ -512,7 +548,6 @@ def main():
         s, text, _, _ = simulate(engine, audio, box, (4.0, lambda s, b: setattr(b, "app", 2)))
         assert s.frozen == "the focused app changed"
         print(f"app switched at 4 s: editing stopped ({s.frozen})")
-    print("live checks: ok")
 
 
 if __name__ == "__main__":

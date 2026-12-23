@@ -7,6 +7,7 @@ the edges, and the pill goes to the screen holding most of the active window.
 
   python3 backend/tests/test_pill_spot.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 # needs: swiftc
 import re, subprocess, tempfile
 from pathlib import Path

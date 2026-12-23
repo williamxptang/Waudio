@@ -6,6 +6,7 @@ measured (~/Documents/Speech/mlx-staging/ocr-test/results/layout2/).
 
   python3 backend/tests/test_ocr_layout.py [--real]
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import json, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

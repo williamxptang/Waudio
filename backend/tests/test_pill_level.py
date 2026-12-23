@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 """The pill's waveform: how loud a block of the microphone shows (level_of), the recorder handing the
 loudest block since it was last asked, the line to the host carrying a number only, and the host's
-own bar rules (packaging/macos/Host.swift WaveView.next, HUD.hintLine, compiled on their own).
+own bar rules (packaging/macos/Host.swift WaveView.next, HUD.hintLine, compiled on their own); the host's notice
+rules (shows, readsOut, keepsWords, defers, pillMessage, noticeSeconds) and that every message fits its notice time.
 
   python3 backend/tests/test_pill_level.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 # needs: swiftc
 import math, re, subprocess, sys, tempfile
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend"))
 import numpy as np
-from waudio import platforms as osd
+from waudio import NAME, platforms as osd
 from waudio.input import microphone
 from waudio.input.microphone import Recorder, level_of
 
@@ -47,8 +49,15 @@ real_say, real_hosted = osd.say, osd.HOSTED
 import waudio.platforms.macos as mac
 mac.say, mac.HOSTED = said.append, True
 osd.pill_level(0.5); osd.pill_mic("MacBook Pro\nMicrophone"); osd.pill_hint("Esc  again to cancel")
+long_message = "Stopped typing: you moved to another app or field | the text is in History " * 4  # 300 characters
+osd.pill_note(long_message); osd.announce("Nothing to\nread"); osd.hud("notice", long_message)
 mac.say, mac.HOSTED = real_say, real_hosted
-assert said == ["WAUDIO_LEVEL=0.50", "WAUDIO_PILL_MIC=MacBook Pro Microphone", "WAUDIO_PILL_HINT=Esc again to cancel"], said
+assert said[:3] == ["WAUDIO_LEVEL=0.50", "WAUDIO_PILL_MIC=MacBook Pro Microphone", "WAUDIO_PILL_HINT=Esc again to cancel"], said
+# a message's start says what happened: the hint-row message and the notice keep it (cut at the end, one line each)
+note, spoken, notice = said[3:]
+assert note.startswith("WAUDIO_PILL_NOTE=Stopped typing: you moved") and len(note) > len("WAUDIO_PILL_NOTE=") + 60, note
+assert notice.startswith("WAUDIO_HUD=notice|Stopped typing: you moved") and notice.count("|") == 1, notice
+assert spoken == "WAUDIO_ANNOUNCE=Nothing to read", spoken
 
 # the host's bar rules, compiled with swiftc
 host = (ROOT / "packaging" / "macos" / "Host.swift").read_text()
@@ -63,8 +72,61 @@ parts = [re.search(p, host, re.S) for p in (r"    static let release: CGFloat = 
                                              r"    static func metrics\(.*?\n    }\n",
                                              r"    static func letGoHides\(.*?\n",
                                              r"    struct Alphas \{.*?\n",
-                                             r"    static func alphas\(.*?\n    }\n")]
-assert all(parts), "WaveView.release / next / barCount / rowWidth or HUD.hintLine / hintShown / pillHeight / metrics / alphas not found in Host.swift"
+                                             r"    static func alphas\(.*?\n    }\n",
+                                             r"    static func noticeSeconds\(.*?\n    }\n",
+                                             r"    static func shows\(.*?\n    }\n",
+                                             r"    static func readsOut\(.*?\n",
+                                             r"    static func keepsWords\(.*?\n",
+                                             r"    static func defers\(.*?\n",
+                                             r"    static func pillMessage\(.*?\n    }\n")]
+assert all(parts), "WaveView.release / next / barCount / rowWidth or HUD.hintLine / hintShown / pillHeight / metrics / alphas / noticeSeconds not found in Host.swift"
+# a notice (app.py notify) stays long enough to read at 15 characters a second up to 8 s: so no message is longer than 120
+# Every message the pill can show as it can read (app.py notify / _say_at_stop, the reader's _failed / on_error): constants
+# put in (AX_DEAD …), {NAME} as the app's name, any other {…} as 25 characters (a microphone's name, an error's
+# type), both sides of an `if … else`, and a message passed in a variable from that function's assignments.
+import ast
+def messages_in(path, calls):
+    tree = ast.parse(path.read_text())
+    consts = {t.id: n.value for n in tree.body if isinstance(n, ast.Assign) for t in n.targets
+              if isinstance(t, ast.Name) and t.id.isupper()}
+    def texts(node, scope):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return [node.value]
+        if isinstance(node, ast.JoinedStr):
+            return ["".join(v.value if isinstance(v, ast.Constant) else
+                            (NAME if getattr(v.value, "id", "") == "NAME" else "x" * 25) for v in node.values)]
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return [l + r for l in texts(node.left, scope) for r in texts(node.right, scope)]
+        if isinstance(node, ast.IfExp):
+            return texts(node.body, scope) + texts(node.orelse, scope)
+        if isinstance(node, ast.Lambda):  # a message made by a function (cancel's why=, a reason with its outcome)
+            return texts(node.body, scope)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):  # slept(kept), say(…): what it is, called
+            return texts(node.func, scope) if node.func.id != "say" else texts(node.args[0], scope) if node.args else []
+        if isinstance(node, ast.Name) and node.id in consts:
+            return texts(consts[node.id], scope)
+        if isinstance(node, ast.Name):  # a variable: what the function assigns to it
+            return [t for n in ast.walk(scope) if isinstance(n, ast.Assign) and any(getattr(x, "id", "") == node.id for x in n.targets)
+                    for t in texts(n.value, scope)]
+        return []
+    found = []
+    for fn in ast.walk(tree):
+        if isinstance(fn, ast.FunctionDef):
+            for call in ast.walk(fn):
+                if isinstance(call, ast.Call) and getattr(call.func, "attr", "") in calls and call.args:
+                    found += texts(call.args[-1], fn)
+                if isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "_close_failed" and call.args:
+                    found += texts(call.args[0], fn)  # the reason a failed close says
+                if isinstance(call, ast.Call) and getattr(call.func, "attr", "") == "cancel":  # why=: its notice
+                    found += [t for k in call.keywords if k.arg == "why" for t in texts(k.value, fn)]
+                if isinstance(call, ast.Call) and getattr(call.func, "id", "") == "say" and call.args:  # an outcome
+                    found += texts(call.args[0], fn)
+    return found
+messages = messages_in(ROOT / "backend" / "waudio" / "app.py", {"notify", "_say_at_stop"})
+messages += messages_in(ROOT / "backend" / "waudio" / "reader.py", {"_failed", "on_error"})
+assert len(messages) > 35 and any(m.startswith("No voice yet") for m in messages) \
+    and any(m.startswith("Nothing to read") for m in messages), "the pill's messages not found"
+assert all(len(m) <= 120 for m in messages), [m for m in messages if len(m) > 120]
 CHECKS = r"""
 var failed: [String] = []
 func check(_ ok: Bool, _ what: String) { if !ok { failed.append(what) } }
@@ -150,6 +212,35 @@ for o in settings {
 }
 for (out, edge) in [(CGFloat(0.05), CGFloat(0.1)), (0, 0.1), (3, 1), (.nan, 1)] {
     check(W.alphas(out).background == edge && W.alphas(out).wave == edge, "\(out) kept to \(edge)")
+}
+// a notice shows and is read out; transcribing after a notice doesn't keep its text as if it were your words
+// (after your words it does); the work going on behind a notice waits for it, a new start doesn't
+check(W.shows("notice") && W.readsOut("notice"), "a notice shows and is read")
+for work in ["live", "transcribing", "loading", "done"] { check(W.defers(work), "\(work) waits behind a notice") }
+for start in ["listening", "reading", "notice", "hide", "preview", "sizing"] { check(!W.defers(start), "\(start) replaces a notice") }
+for other in ["listening", "live", "transcribing", "loading", "done", "reading"] { check(W.shows(other), "\(other) shows") }
+for hidden in ["hide", "ready", "error", ""] { check(!W.shows(hidden), "\(hidden) hides") }
+check(!W.readsOut("done") && !W.readsOut("live"), "only a notice is read out")
+// the host's hint-row and VoiceOver lines: which they are, and their whole text (an "=" in it kept)
+let lines: [(String, String, String)] = [("WAUDIO_PILL_MIC=Studio Mic", "mic", "Studio Mic"),
+    ("WAUDIO_PILL_HINT=Esc again to cancel", "hint", "Esc again to cancel"),
+    ("WAUDIO_PILL_NOTE=Not pasted: a=b", "note", "Not pasted: a=b"), ("WAUDIO_ANNOUNCE=Nothing to read", "announce", "Nothing to read")]
+check(!lines.isEmpty, "no lines")
+for (line, kind, text) in lines {
+    let m = W.pillMessage(line)
+    check(m?.kind == kind && m?.text == text, "\(line) -> \(String(describing: m))")
+}
+for other in ["WAUDIO_HUD=notice|x", "WAUDIO_PILL={}", "WAUDIO_LEVEL=0.5", "plain log"] { check(W.pillMessage(other) == nil, "\(other) is not one") }
+check(!W.keepsWords(after: "notice") && W.keepsWords(after: "live") && W.keepsWords(after: ""), "words kept after a notice")
+// a notice: at least 3.5 s, at most 8 s, never shorter for a longer message, and long enough to read
+// at 15 characters a second up to 120 characters
+let lengths = Array(0...120)
+check(!lengths.isEmpty, "no notice lengths")
+for n in lengths {
+    let t = W.noticeSeconds(String(repeating: "a", count: n))
+    check(t >= 3.5 && t <= 8, "a notice of \(n) characters stays \(t) s")
+    check(t >= Double(n) / 15, "a notice of \(n) characters can't be read in \(t) s")
+    if n > 0 { check(t >= W.noticeSeconds(String(repeating: "a", count: n - 1)), "a longer notice stays shorter at \(n)") }
 }
 if failed.isEmpty { print("ok") } else { print(failed.joined(separator: "\n")); exit(1) }
 """

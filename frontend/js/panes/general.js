@@ -9,7 +9,7 @@ export const id = "general";
 export const title = "General";
 export const iconName = "general";
 export const slice = (s) => [s.settings.ui, s.settings.audio, s.settings.pill, s.pill_placing, s.settings.engine.load_at_start, s.login, s.login_available, s.version, s.sounds];
-// Developer mode is on by default while the app is being tested (config.toml [ui] developer).
+// Developer mode: config.toml [ui] developer.
 
 const VOLUMES = [["0.3", "Soft"], ["0.6", "Medium"], ["1", "Loud"]];
 // a fixed spot: [across, down], each a share of the room the pill has on the screen (0 left / top, 1 right / bottom)

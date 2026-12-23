@@ -1,7 +1,9 @@
 // The panes, grouped and ordered by what they do:
 //   no heading: General (the app itself, incl. sounds), Dictate (language and characters that come
-//   out), Speech (read aloud: shortcut, voice, speed, voice model), History (every dictation);
-//   System — Model (one page per kind: ASR, TTS, OCR; panes/model/), Troubleshoot (what's wrong and
+//   out), Speech (read aloud: shortcut, voice, speed, voice model), LLM (language models for your programs,
+//   through Wbridge; panes/llm/), History (every dictation, and the calls made through the hub);
+//   System — Model (one page per kind: ASR, TTS, OCR, LLM; panes/model/; each says where it runs: this Mac or
+//   the model server), Hub (what needs you, the model server's address, keys, callers), Plugins (approve, run, their pages), Troubleshoot (what's wrong and
 //   the fix; the status dot opens it), Shortcut (how dictation is triggered system-wide), Permissions;
 //   Developer — its own section, last, shown only in developer mode (pages: panes/developer/).
 // Each pane module exports:
@@ -15,15 +17,18 @@ import * as general from "./general.js";
 import * as shortcut from "./shortcut.js";
 import * as dictate from "./dictate.js";
 import * as speech from "./speech.js";
+import * as llm from "./llm.js";
 import * as history from "./history.js";
 import * as model from "./model.js";
 import * as permissions from "./permissions.js";
 import * as developer from "./developer.js";
 import * as troubleshoot from "./troubleshoot.js";
+import * as hub from "./hub.js";
+import * as plugins from "./plugins.js";
 
 export const GROUPS = [
-  [null, [general, dictate, speech, history]],
-  ["System", [model, troubleshoot, shortcut, permissions]],
+  [null, [general, dictate, speech, llm, history]],
+  ["System", [model, hub, plugins, troubleshoot, shortcut, permissions]],
   ["Developer", [developer]],  // shown only in developer mode (developer.visible)
 ];
 export const PANES = GROUPS.flatMap(([, panes]) => panes);

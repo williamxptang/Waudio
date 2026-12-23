@@ -143,3 +143,15 @@ button { cursor: pointer; border: 0; background: none; padding: 0; }
 .ask-title { font-weight: 600; margin-bottom: 6px; }
 .ask-text { font-size: 13px; color: var(--fg-muted); margin: 0 0 14px; }
 .ask-buttons { display: flex; justify-content: flex-end; gap: 8px; }
+.hosts-ask { width: min(520px, calc(100vw - 32px)); max-width: none; display: flex; flex-direction: column; gap: 12px; }
+.hosts-ask .ask-text { margin: 0; }
+.hosts-part { display: flex; flex-direction: column; gap: 8px; }
+.hosts-list { list-style: none; margin: 0; padding: 0; max-height: 280px; overflow-y: auto; border: 1px solid var(--line); border-radius: var(--r-sm, 6px); }
+.hosts-list:empty { display: none; }
+.hosts-list li { display: flex; align-items: center; justify-content: space-between; padding: 3px 4px 3px 10px; font-size: 13px; }
+.hosts-list li + li { border-top: 1px solid var(--line); }
+.hosts-bad:empty { display: none; }
+.hosts-summary { font-size: 13px; }
+.hosts-ask [hidden] { display: none !important; }
+.hosts-part .ctl-row .input { flex: 1; min-width: 0; }
+.hosts-ask .ask-text.warn-line { color: var(--warn); }

@@ -46,10 +46,20 @@
     POST ocr/models/pick        native folder picker -> sets [ocr] models_dir -> OCR models found
     POST services/open, services/refresh   Keyboard settings (a Services key); re-read the list
     GET  history                [?q=&offset=&limit=] your dictations, newest first (q: words to find)
+                                the recent ones History on disk doesn't have (History off…) first, while their recording is kept ("mem")
     POST history/copy {id}, history/delete {id}, history/clear
     POST history/again {id}     transcribe a kept recording again (the newest few keep theirs; all, with keep_audio)
     GET  history/audio          [?id=] a kept recording, as a .wav file
     POST history/said {id, text}  what you really said ("" removes it)
+    GET  plugins                the plugins found, their state, problems, the devices and their leases
+    POST plugins/rescan, plugins/approve {id, decline?: [optional uses]}, plugins/off {id}, plugins/on {id},
+         plugins/forget {id}, plugins/settings {id, values}, plugins/grant {id, permission, answer: always|once|no},
+         plugins/move {id, earlier}  its part (and tab) one place earlier or later in the browser extension
+    POST plugins/add-folder     a folder of plugins, chosen in the system's folder window (cancelled: nothing changes);
+         plugins/remove-folder {path}  one of the owner's (never the default); plugins/show-folder {path}  in Finder
+    GET  plugins/page [?id=]    its status as a page; POST plugins/check {id}
+    POST plugins/run {id, action, confirmed}  an action (its answer) or a job (its id); GET plugins/job [?id=];
+                                POST plugins/cancel {id}
 """
 import json, logging, os, sys, time
 from pathlib import Path
@@ -58,9 +68,17 @@ from .. import LOG_FILE, NAME, __version__
 from .. import browsers, platforms as osd
 from ..engine import breeze, models, ocr, persona, script, tts
 from ..input.shortcut import ShortcutError, check, describe
-from . import logs
+from . import hub_api, logs
 
 log = logging.getLogger("waudio")
+
+
+class _NoLock:
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
 
 
 class Raw(bytes):
@@ -97,32 +115,154 @@ ROUTES = {
     ("GET", "history"): "history_list", ("POST", "history/copy"): "history_copy",
     ("POST", "history/delete"): "history_delete", ("POST", "history/again"): "history_again", ("POST", "history/clear"): "history_clear",
     ("GET", "history/audio"): "history_audio", ("POST", "history/said"): "history_said",
+    ("GET", "plugins"): "plugins_list", ("POST", "plugins/rescan"): "plugins_rescan",
+    ("POST", "plugins/approve"): "plugins_approve", ("POST", "plugins/off"): "plugins_off",
+    ("POST", "plugins/forget"): "plugins_forget", ("GET", "plugins/page"): "plugins_page",
+    ("POST", "plugins/on"): "plugins_on", ("POST", "plugins/settings"): "plugins_settings",
+    ("POST", "plugins/grant"): "plugins_grant", ("POST", "plugins/move"): "plugins_move",
+    ("POST", "plugins/add-folder"): "plugins_add_folder", ("POST", "plugins/remove-folder"): "plugins_remove_folder",
+    ("POST", "plugins/show-folder"): "plugins_show_folder",
+    ("POST", "plugins/check"): "plugins_check", ("POST", "plugins/run"): "plugins_run",
+    ("GET", "plugins/job"): "plugins_job", ("POST", "plugins/cancel"): "plugins_cancel",
 }
 
 
-class Api:
+ROUTES.update(hub_api.ROUTES)  # the hub and the model server (server/hub_api.py)
+
+
+class Api(hub_api.HubApi):
     def __init__(self, app):
         self.app = app
 
     def call(self, method, name, body):
+        from ..hub.errors import HubError
         fn = ROUTES.get((method, name))
         if not fn:
             return 404, {"error": f"no endpoint {method} {name}"}
         try:
             return 200, getattr(self, fn)(**body)
-        except (ValueError, KeyError, TypeError) as e:
+        except (ValueError, KeyError, TypeError, HubError) as e:
             return 400, {"error": str(e).strip("'\"")}
         except Exception as e:
             log.exception(f"api {name} failed")
             return 500, {"error": str(e)}
+
+    # ---------- plugins (docs/plugins.md; backend/waudio/plugins) ----------
+    def _plugins(self):
+        host = self.app.plugins
+        if host is None:
+            raise ValueError("no plugin folder is set (Settings → Plugins)")
+        return host
+
+    def _plugin_call(self, fn, *a, **k):
+        """A plugin's refusal or failure is an answer for the page ({ok: false, kind, message}), never a 500."""
+        from ..hub.errors import HubError
+        from ..plugins.process import PluginError
+        try:
+            return fn(*a, **k)
+        except (PluginError, HubError) as e:
+            return {"ok": False, "kind": e.kind, "message": str(e)}
+
+    @staticmethod
+    def _yes(v):
+        """The owner's yes: true (or "true"); anything else, "false" included, is no."""
+        return v is True or (isinstance(v, str) and v.strip().lower() == "true")
+
+    def _plugin_folders(self):
+        """[{path, default}]: the default plugins folder first, then the owner's ([plugins] dirs), as saved."""
+        from ..plugins.host import INSTALLED
+        default = osd.data_dir() / "plugins" / INSTALLED
+        cfg = getattr(self.app, "cfg", None) or {}
+        mine = [d for d in (cfg.get("plugins") or {}).get("dirs") or [] if isinstance(d, str)]
+        return [{"path": str(default), "default": True}] + [{"path": d, "default": False} for d in mine
+                                                             if Path(d).expanduser() != default]
+
+    def plugins_list(self):
+        host = self.app.plugins
+        if host is None:
+            return {"on": False, "plugins": [], "problems": [], "devices": {}, "folders": self._plugin_folders()}
+        return {"on": True, "plugins": host.list(), "problems": host.problems, "devices": host.devices.snapshot(),
+                "folders": self._plugin_folders()}
+
+    def plugins_add_folder(self):
+        mine = [f["path"] for f in self._plugin_folders() if not f["default"]]
+        path = osd.pick_folder(mine[-1] if mine else str(Path.home()), "Choose a folder that holds plugins")
+        if path and path not in mine and Path(path).expanduser() != Path(self._plugin_folders()[0]["path"]):
+            self.set_setting("plugins", "dirs", mine + [path])
+        return self.plugins_list()
+
+    def plugins_remove_folder(self, path):
+        mine = [f["path"] for f in self._plugin_folders() if not f["default"]]
+        if path in mine:
+            self.set_setting("plugins", "dirs", [d for d in mine if d != path])
+        return self.plugins_list()
+
+    def plugins_show_folder(self, path):
+        if path not in [f["path"] for f in self._plugin_folders()]:  # only a plugins folder, never any path asked
+            return {"ok": False, "kind": "bad_request", "message": "not one of the plugins folders"}
+        if path == self._plugin_folders()[0]["path"]:
+            Path(path).mkdir(parents=True, exist_ok=True)  # the default one: there to open, even before a scan
+        osd.open_path(Path(path).expanduser())
+        return {}
+
+    def plugins_rescan(self):
+        self._plugins().scan()
+        return self.plugins_list()
+
+    def plugins_approve(self, id, decline=()):
+        return self._plugin_call(lambda: {"state": self._plugins().approve(id, list(decline or ()))})
+
+    def plugins_on(self, id):
+        return {"state": self._plugins().turn_on(id)}
+
+    def plugins_settings(self, id, values):
+        return self._plugin_call(lambda: {"values": self._plugins().set_settings(id, values)})
+
+    def plugins_grant(self, id, permission, answer):
+        return self._plugin_call(lambda: {"grants": self._plugins().grant(id, permission, answer)})
+
+    def plugins_move(self, id, earlier):
+        return self._plugin_call(lambda: {"parts": self._plugins().move_part(id, bool(earlier))})
+
+    def plugins_off(self, id):
+        self._plugins().turn_off(id)
+        return {"state": self._plugins().state(id)}
+
+    def plugins_forget(self, id):
+        self._plugins().forget(id)
+        return {"state": self._plugins().state(id)}
+
+    def plugins_page(self, id):
+        return self._plugin_call(self._plugins().page, id)
+
+    def plugins_check(self, id):
+        return self._plugin_call(self._plugins().check, id)
+
+    def plugins_run(self, id, action, confirmed=False):
+        return self._plugin_call(self._plugins().run, id, action, confirmed=self._yes(confirmed))
+
+    def plugins_job(self, id):
+        job = self._plugins().job(id)
+        if job is None:
+            raise KeyError(f"no job {id}")
+        return job
+
+    def plugins_cancel(self, id):
+        if self._plugins().job(id) is None:
+            raise KeyError(f"no job {id}")
+        self._plugins().cancel(id)
+        return {"ok": True}
 
     # ---------- endpoints ----------
     def state(self):
         return self.app.snapshot()
 
     def set_setting(self, section, key, value):
-        for k, v in self.validate(section, key, value):
-            self.app.set_option(section, k, v)
+        lock = getattr(self.app, "settings_lock", None)
+        with lock if lock is not None else _NoLock():  # checked against what is saved now, and saved, one at a time
+            pairs = self.validate(section, key, value)
+            for k, v in pairs:
+                self.app.set_option(section, k, v)
         return self.app.snapshot()
 
     def shortcut_check(self, keys, mode="toggle"):
@@ -403,17 +543,23 @@ class Api:
         return {}
 
     def history_list(self, q="", offset=0, limit=200):
-        r = self.app.store.list(q, max(0, int(offset)), max(1, min(100_000, int(limit))))
+        offset, limit = max(0, int(offset)), max(1, min(100_000, int(limit)))
+        words = str(q or "").lower().split()  # first, the recent ones History on disk doesn't have (History off…)
+        mem = [e for e in self.app.memory_entries() if all(w in e["text"].lower() for w in words)]
+        r = self.app.store.list(q, max(0, offset - len(mem)), max(1, limit - len(mem[offset:offset + limit])))
         kept = self.app.kept_recordings()
         for e in r["entries"]:
             e["again"] = e["audio"] or e["id"] in kept
+        r["entries"] = (mem[offset:offset + limit] + r["entries"])[:limit]
+        r["total"] += len(mem)
+        self.app.history_seen()  # shown: the menu's "cut off by sleep" count goes
         return r
 
     def history_copy(self, id):
-        e = self.app.store.get(str(id))
+        e = self.app.memory_entry(str(id)) or self.app.store.get(str(id))
         if not e:
             raise ValueError("that dictation is no longer in the history")
-        osd.copy_text(e["text"])
+        self.app.copy(e["text"])
         return {}
 
     def history_again(self, id):
@@ -435,13 +581,16 @@ class Api:
         return {}
 
     def history_delete(self, id):
+        if self.app.memory_entry(str(id)):  # a recent one History on disk doesn't have: only in memory
+            self.app.forget(str(id))
+            return {"count": self.app.store.count()}
         if not self.app.store.delete(str(id)):
             raise ValueError("that dictation is no longer in the history")
         self.app.forget(str(id))
         return {"count": self.app.store.count()}
 
     def history_clear(self):
-        n = self.app.store.clear()
+        n = self.app.store.clear() + len(self.app.memory_entries())  # the "Not saved" rows go too
         self.app.forget(None)
         return {"deleted": n}
 
@@ -643,6 +792,10 @@ class Api:
                 if not breeze.STREAM_MIN <= value <= breeze.STREAM_MAX:
                     raise ValueError(f"stream chunk between {breeze.STREAM_MIN} and {breeze.STREAM_MAX} s")
                 value = breeze.chunk_seconds(value)
+            case "read", "keep_output_s":
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 600:
+                    raise ValueError("keep the speaker open 0 to 600 seconds")
+                value = int(value)
             case "read", "unload_after_minutes":
                 if isinstance(value, bool) or float(value) != int(float(value)):
                     raise ValueError("a whole number of minutes")
@@ -681,6 +834,26 @@ class Api:
             case "ui", "theme":
                 if value not in ("system", "light", "dark"):
                     raise ValueError(f"unknown theme {value!r}")
+            case "hub", _:  # checked whole, as the hub reads it (a mistake named; nothing saved)
+                from ..hub.settings import KEYS as HUB_KEYS, parse as parse_hub
+                if key not in HUB_KEYS:
+                    raise ValueError(f"[hub] has no {key}")
+                parse_hub({**(cfg.get("hub") or {}), key: value})
+            case "plugins", _:
+                from ..plugins.host import Policy
+                if key not in ("dirs", "quiet_hours", "always_allow", "idle_stop_s", "daily_calls"):
+                    raise ValueError(f"[plugins] has no {key}")
+                if key == "dirs":
+                    if not isinstance(value, list):
+                        raise ValueError("plugin folders are a list: [\"~/my-plugins\"]")
+                    value = [str(Path(str(d)).expanduser()) for d in value]
+                    saved = {str(Path(str(d)).expanduser()) for d in (cfg.get("plugins") or {}).get("dirs") or []
+                             if isinstance(d, str)}
+                    missing = [d for d in value if not Path(d).is_dir() and d not in saved]  # a saved one gone (a
+                    # drive unplugged) stays until removed: never a reason another folder can't be added or removed
+                    if missing:
+                        raise ValueError(f"no folder at {missing[0]}")
+                Policy.from_table({**(cfg.get("plugins") or {}), key: value})
             case _:
                 raise ValueError(f"[{section}] {key} can't be changed from the settings page")
         return [(key, value)]

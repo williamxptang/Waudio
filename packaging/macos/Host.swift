@@ -1,9 +1,11 @@
 // Waudio macOS host — a thin AppKit/WKWebView shell.
 //
-// 1. Starts the Python backend (`python -m waudio` in <project>/backend) as a child process,
-//    so macOS gives Microphone and Accessibility to Waudio.app, not to Python.
-//    The Python and project paths come from Info.plist (WAPython, WAProject), filled in by
-//    build_app.sh, so editing the Python code never changes the app or its signature.
+// 1. Starts the Python backend (`python -m waudio` in Contents/Resources/app/backend, the code build_app.sh
+//    copied into the bundle) as a child process, so macOS gives Microphone and Accessibility to the app, not
+//    to Python. The Python path comes from Info.plist (WAPython), filled in by build_app.sh; the code is the
+//    bundle's own (a checkout is not needed to run, and Python edits reach the app with a rebuild). The engine
+//    reads and saves its settings in ~/Library/Application Support/<name>/config.toml (WAUDIO_CONFIG) and
+//    writes its bytecode to ~/Library/Caches/<name>/pycache (PYTHONPYCACHEPREFIX), never into the signed bundle.
 // 2. Reads the child's stdout; a line `WAUDIO_SETTINGS=<url>` (menu bar → Settings…) opens
 //    the settings window, which shows the frontend/ page served by the backend. `WAUDIO_URL=`
 //    (printed at every backend start) re-points an open window after a restart.
@@ -16,8 +18,9 @@
 // 4. Shows a Dock icon while the settings window is open; menu-bar-only otherwise.
 //    Draws the floating pill (HUD below) from `WAUDIO_HUD=<state>|<detail>` lines; those
 //    lines can carry dictated text, so they are never written to host.log; nor are `WAUDIO_LEVEL=<0..1>`
-//    (the microphone's loudness for the waveform, ~12 a second), `WAUDIO_PILL_MIC=` and `WAUDIO_PILL_HINT=`
-//    (the pill's key-hint row). `WAUDIO_PILL={json}`
+//    (the microphone's loudness for the waveform, ~12 a second), `WAUDIO_PILL_MIC=`, `WAUDIO_PILL_HINT=` and
+//    `WAUDIO_PILL_NOTE=` (the pill's key-hint row: a short note of ours, a message), and `WAUDIO_ANNOUNCE=`
+//    (a message for VoiceOver only). `WAUDIO_PILL={json}`
 //    carries its settings (on/off, transparency, size, theme, position, spot); `WAUDIO_PILL_PLACE=1|0`
 //    turns placing mode on / off (the pill shown and draggable; each drop goes back as
 //    `WAUDIO_DO pill_spot <across> <down>`).
@@ -28,6 +31,8 @@
 // 6. macOS Services (Info.plist NSServices): "Read Aloud with Waudio" passes the selected text to
 //    the backend as `WAUDIO_READ ["<text>"]` (JSON, one line; stdin only, never host.log);
 //    "Stop Reading with Waudio" sends `WAUDIO_DO stop_reading`.
+// 7. The owner's Allow / Deny for a program's ask (OwnerAsk below): `WAUDIO_ASK {json}` shows it, the answer goes
+//    back as `WAUDIO_ANSWER {json}`; never logged.
 // Child output is appended to ~/Library/Logs/Waudio/host.log.
 //
 // Built without an Xcode project (swiftc + hand-assembled .app, see build_app.sh).
@@ -49,13 +54,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private var backend: Process?
     private var logHandle: FileHandle?
     private var toChild: FileHandle?
+    private let ownerAsk = OwnerAsk()
     private let hud = HUD()
     private var quitting = false
 
     override init() {
         super.init()
-        hud.log = { [weak self] line in self?.logHandle?.write(Data((line + "\n").utf8)) }
+        hud.log = { [weak self] line in self?.logHandle?.write(Data((AppDelegate.redacted(line) + "\n").utf8)) }
         hud.send = { [weak self] line in try? self?.toChild?.write(contentsOf: Data((line + "\n").utf8)) }
+        ownerAsk.send = { [weak self] line in try? self?.toChild?.write(contentsOf: Data((line + "\n").utf8)) }
     }
 
     // MARK: launch
@@ -130,7 +137,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     /// Settings → Permissions → Open in Safari: Safari's Extensions settings with ours selected.
     private func openSafariSettings() {
         SFSafariApplication.showPreferencesForExtension(withIdentifier: safariID) { [weak self] error in
-            if let error { self?.logHandle?.write(Data("Safari settings: \((error as NSError).domain) \((error as NSError).code)\n".utf8)) }
+            if let error { self?.logHandle?.write(Data(AppDelegate.redacted("Safari settings: \((error as NSError).domain) \((error as NSError).code)\n").utf8)) }
         }
         safariAsked = .distantPast  // ask again soon: it may be switched on now
     }
@@ -249,21 +256,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         Bundle.main.object(forInfoDictionaryKey: key) as? String
     }
 
+    /// A backend line as host.log keeps it: a settings URL's token (`?t=…`) never reaches the file, where any program
+    /// of the owner's (a plugin too) could read it and drive Settings with it.
+    static func redacted(_ line: String) -> String {
+        guard line.hasPrefix("WAUDIO_URL=") || line.hasPrefix("WAUDIO_SETTINGS=") else { return line }
+        return line.replacingOccurrences(of: #"([?&]t=)[^&#\s]*"#, with: "$1(hidden)", options: .regularExpression)
+    }
+
     private func openLog() -> FileHandle? {
         let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/\(appName)")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let file = dir.appendingPathComponent("host.log")
         if !FileManager.default.fileExists(atPath: file.path) {
-            FileManager.default.createFile(atPath: file.path, contents: nil)
+            FileManager.default.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600])
         }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)  // the owner's only
         let h = try? FileHandle(forWritingTo: file)
         h?.seekToEndOfFile()
         return h
     }
 
     private func spawnBackend() throws {
-        guard let python = setting("WAPython"), let project = setting("WAProject"),
-              FileManager.default.isExecutableFile(atPath: python) else {
+        guard let python = setting("WAPython"), FileManager.default.isExecutableFile(atPath: python) else {
             throw NSError(domain: appID, code: 1, userInfo: [
                 NSLocalizedDescriptionKey: "Python not found (Info.plist WAPython). Rebuild with packaging/macos/build_app.sh.",
             ])
@@ -276,12 +290,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         let p = Process()
         p.executableURL = useEngine ? engine : URL(fileURLWithPath: python)
         p.arguments = ["-m", "waudio"]
-        p.currentDirectoryURL = URL(fileURLWithPath: project).appendingPathComponent("backend")
+        // the code the build put in the bundle: app/backend, with app/frontend, app/browser and app/VERSION beside it
+        let backendDir = Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/app/backend")
+        guard FileManager.default.fileExists(atPath: backendDir.path) else {
+            throw NSError(domain: appID, code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "The app has no code of its own (Contents/Resources/app). Rebuild with packaging/macos/build_app.sh.",
+            ])
+        }
+        p.currentDirectoryURL = backendDir
 
         var env = ProcessInfo.processInfo.environment
         env["WAUDIO_HOST"] = "1"
         if useEngine { env["__PYVENV_LAUNCHER__"] = python }  // the venv, as its python would set it
         env["WAUDIO_APP"] = Bundle.main.bundlePath
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let support = home.appendingPathComponent("Library/Application Support/\(appName)")
+        env["WAUDIO_CONFIG"] = support.appendingPathComponent("config.toml").path  // the app's own settings, not the checkout's
+        env["PYTHONPYCACHEPREFIX"] = home.appendingPathComponent("Library/Caches/\(appName)/pycache").path  // nothing is written into the signed bundle
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"  // Finder-launched apps get a minimal PATH
         p.environment = env
 
@@ -302,6 +327,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             while let nl = lineBuffer.firstIndex(of: 0x0A) {
                 let line = String(decoding: lineBuffer[..<nl], as: UTF8.self)
                 lineBuffer.removeSubrange(...nl)
+                if line.hasPrefix("WAUDIO_ASK ") || line.hasPrefix("WAUDIO_ASK_END ") {  // the owner's Allow / Deny: first
+                    // (its text may hold anything a program sent, "WAUDIO_HUD=" too) and never logged
+                    let end = line.hasPrefix("WAUDIO_ASK_END ")
+                    let body = String(line.dropFirst(end ? "WAUDIO_ASK_END ".count : "WAUDIO_ASK ".count))
+                    DispatchQueue.main.async { end ? self.ownerAsk.end(body) : self.ownerAsk.show(body) }
+                    continue
+                }
+                if line.contains("WAUDIO_ASK") { continue }  // garbled: dropped, never logged
                 if line.contains("WAUDIO_HUD=") {  // may carry dictated text: never logged
                     guard line.hasPrefix("WAUDIO_HUD=") else { continue }  // garbled: drop it
                     let parts = line.dropFirst("WAUDIO_HUD=".count).split(separator: "|", maxSplits: 1)
@@ -315,10 +348,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                     DispatchQueue.main.async { self.hud.level(CGFloat(v)) }
                     continue
                 }
-                if line.hasPrefix("WAUDIO_PILL_MIC=") || line.hasPrefix("WAUDIO_PILL_HINT=") {  // the hint row
-                    let mic = line.hasPrefix("WAUDIO_PILL_MIC=")
-                    let v = String(line.drop { $0 != "=" }.dropFirst())
-                    DispatchQueue.main.async { mic ? self.hud.microphone(v) : self.hud.note(v) }
+                if let m = HUD.pillMessage(line) {  // the hint row, or VoiceOver only (while reading aloud)
+                    DispatchQueue.main.async {
+                        switch m.kind {
+                        case "mic": self.hud.microphone(m.text)
+                        case "announce": HUD.announce(m.text)
+                        default: self.hud.note(m.text, message: m.kind == "note")
+                        }
+                    }
                     continue
                 }
                 if line.hasPrefix("WAUDIO_PILL=") {  // Settings → General → Pill
@@ -331,7 +368,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                     DispatchQueue.main.async { self.hud.placeMode(on) }
                     continue
                 }
-                self.logHandle?.write(Data((line + "\n").utf8))
+                self.logHandle?.write(Data((AppDelegate.redacted(line) + "\n").utf8))
                 if line.hasPrefix("WAUDIO_SETTINGS="),
                    let url = URL(string: String(line.dropFirst("WAUDIO_SETTINGS=".count)).trimmingCharacters(in: .whitespaces)) {
                     DispatchQueue.main.async { self.showSettings(url) }
@@ -348,7 +385,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
         stderr.fileHandleForReading.readabilityHandler = { [weak self] h in
             let chunk = h.availableData
-            if !chunk.isEmpty { self?.logHandle?.write(chunk) }
+            if !chunk.isEmpty {  // through the same rule as every other line (a settings URL never reaches the log)
+                let text = String(decoding: chunk, as: UTF8.self)
+                let kept = text.split(separator: "\n", omittingEmptySubsequences: false).map { AppDelegate.redacted(String($0)) }
+                self?.logHandle?.write(Data(kept.joined(separator: "\n").utf8))
+            }
         }
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
@@ -367,17 +408,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         backend = p
     }
 
-    // MARK: quit — SIGTERM → 5 s → SIGKILL
+    // MARK: quit — stdin closed (4 s) → SIGTERM → 5 s → SIGKILL
 
     func applicationShouldTerminateAfterLastWindowClosed(_ app: NSApplication) -> Bool { false }
 
     func applicationWillTerminate(_ note: Notification) {
         quitting = true
-        guard let p = backend, p.isRunning else { return }
-        kill(p.processIdentifier, SIGTERM)
-        let deadline = Date().addingTimeInterval(5)
-        while p.isRunning && Date() < deadline { usleep(100_000) }
-        if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        guard let p = backend, p.isRunning else { logHandle?.closeFile(); return }
+        // 1. close the engine's stdin: its EOF runs its own quit (the menu's Quit: unmute, stop the keyboard, close
+        //    the plugins and the hub), and the engine ends. 2. still there after 4 s: SIGTERM. 3. 5 s later: SIGKILL.
+        let pipe = toChild
+        toChild = nil  // no later write goes to a closed pipe
+        try? pipe?.close()
+        let polite = Date().addingTimeInterval(4)
+        while p.isRunning && Date() < polite { usleep(100_000) }
+        if p.isRunning {
+            kill(p.processIdentifier, SIGTERM)
+            let deadline = Date().addingTimeInterval(5)
+            while p.isRunning && Date() < deadline { usleep(100_000) }
+            if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+        }
         logHandle?.closeFile()
     }
 
@@ -543,17 +593,19 @@ final class PillView: NSView {
     }
 }
 
-/// The floating pill: only what you are dictating, or the sentence being read aloud. While
+/// The floating pill: what you are dictating, the sentence being read aloud, or a message (a notice). While
 /// listening a waveform (WaveView: one bar per `WAUDIO_LEVEL` line, a number only, never logged;
 /// Reduce Motion: the dot, brightening with the level) and a key-hint row (the microphone from
-/// `WAUDIO_PILL_MIC`, Stop <shortcut>, Cancel Esc; a note from `WAUDIO_PILL_HINT` for 2 s) — or, with
+/// `WAUDIO_PILL_MIC`, Stop <shortcut>, Cancel Esc; a note from `WAUDIO_PILL_HINT` for 2 s, a message from
+/// `WAUDIO_PILL_NOTE`) — or, with
 /// both off in Settings, a pulsing dot — then the words (confirmed ones solid, the unfinished end faded), then
 /// it fades out; while reading aloud a steel-blue dot and the sentence. It sits just above the
 /// text you are typing into (the caret line, else the text box, else above the bottom of the
 /// focused window, else the top of the screen) — or just under the mouse pointer, moving with it,
 /// or at a fixed spot you dragged it to — uses the settings window's colours (the design tokens, light
-/// or dark), never takes focus and lets clicks through (except in placing mode). Status messages
-/// (errors, "stopped") go to the menu-bar icon instead.
+/// or dark), never takes focus and lets clicks through (except in placing mode). Messages (didn't
+/// catch anything, not pasted…) show as a notice and are read out by VoiceOver; the menu-bar menu has
+/// them too.
 final class HUD {
     private let panel: NSPanel
     private let box = PillView()
@@ -572,6 +624,8 @@ final class HUD {
     private var generation = 0  // a fade only hides the panel if nothing was shown since
     private var config = PillConfig()
     private var state = "hide"
+    private var noteWraps = false  // the hint row holds a message (note(message:)): up to two lines
+    private var waiting: (String, String)?  // a line that came while a notice was up (HUD.defers)
     private var dotWidth: NSLayoutConstraint!
     private var dotHeight: NSLayoutConstraint!
     private var textMax: NSLayoutConstraint!
@@ -731,6 +785,8 @@ final class HUD {
         dot.layer?.backgroundColor = HUD.rgb(state == "reading" ? p.reading
                                              : state == "listening" || state == "live" ? p.listening : p.working).cgColor
         textMax.constant = s.width
+        wrapWords(state == "notice")  // a notice wraps at the new width
+        hintRow.preferredMaxLayoutWidth = noteWraps ? s.width : 0
         wave.barWidth = s.bar
         wave.gap = s.gap
         waveHeight.constant = s.wave
@@ -750,29 +806,56 @@ final class HUD {
     /// state: listening | live (detail = confirmed \u{1} unfinished) | transcribing | loading |
     /// done (detail = the final text) | preview | sizing (a Settings slider being dragged: no auto-hide) |
     /// sizing_done (it was let go: hides a sizing pill only) | reading (detail = the sentence being read aloud;
-    /// empty while the first one is made) | hide. Everything else (ready, starting, nothing,
-    /// stopped, error) hides the pill: those are status messages, shown by the menu-bar icon.
+    /// empty while the first one is made) | notice (detail = why a dictation failed or what became of it:
+    /// shown for HUD.noticeSeconds, up to two lines, and read out by VoiceOver even with the pill off; the
+    /// lines of work going on behind it — HUD.defers: live, transcribing, loading, done — wait until it has been
+    /// shown its time; a new dictation takes its place and carries it on in the hint row) | ended (the work
+    /// behind the pill is over: a notice up stays its time and then fades, nothing comes back; else it hides) | hide.
+    /// Everything else (ready, starting, nothing, stopped, error) hides the pill.
     func show(_ newState: String, _ detail: String) {
+        if HUD.readsOut(newState) { HUD.announce(detail) }
         guard config.enabled, !dragging else { return }  // placing mode keeps its own words
-        if newState == "sizing_done" {  // a Settings slider let go: its live preview goes at once (only that)
-            if HUD.letGoHides(state) { hideTimer?.invalidate(); watchdog?.invalidate(); fade() }
+        if newState == "ended" {  // the work behind the pill is over: a notice stays its time, then fades; else it goes
+            if state == "notice" { waiting = nil } else { hideTimer?.invalidate(); watchdog?.invalidate(); state = "hide"; fade() }
             return
         }
-        let shown: Bool
-        switch newState {
-        case "listening", "live", "transcribing", "loading", "done", "preview", "sizing", "reading": shown = true
-        default: shown = false
+        if state == "notice" && HUD.defers(newState) {  // the notice stays its full time; the newest of these waits
+            waiting = (newState, detail)
+            return
         }
+        if newState == "sizing_done" {  // a Settings slider let go: its live preview goes at once (only that),
+            if HUD.letGoHides(state) {   // and work it covered comes back
+                hideTimer?.invalidate(); watchdog?.invalidate()
+                if let next = waiting {
+                    waiting = nil
+                    state = "sizing shown"
+                    setWords("", "")
+                    show(next.0, next.1)
+                } else { state = "hide"; fade() }
+            }
+            return
+        }
+        // a notice over work still going on (transcribing, loading, a stopped dictation's live words): that work
+        // waits behind it, shown again after it; anything else ends what was waiting
+        // (a slider's live preview, too: it covers work as a notice does)
+        let covers = newState == "notice" || newState == "sizing"
+        waiting = !covers ? nil : ["notice", "sizing"].contains(state) ? waiting : HUD.resumes(state).map { ($0, "") }
+        let shown = HUD.shows(newState)
         hideTimer?.invalidate()
         watchdog?.invalidate()
-        guard shown else { return fade() }
-        let wasShown = state != "hide"
+        guard shown else {
+            state = "hide"  // at once, not when the fade ends: a notice right after has no work to give way to
+            return fade()
+        }
+        let wasShown = state != "hide", wasNotice = state == "notice"
+        let carried = wasNotice && newState == "listening" ? words.0 : ""  // a notice a new dictation replaced
         generation += 1  // cancels a fade that is still running
         state = newState
         if ["transcribing", "loading", "reading"].contains(state) {  // the backend always follows these up
             watchdog = Timer.scheduledTimer(withTimeInterval: 90, repeats: false) { [weak self] _ in self?.fade() }
         }
         let p = palette
+        wrapWords(state == "notice")
         dot.layer?.removeAllAnimations()
         dot.layer?.backgroundColor = HUD.rgb(state == "reading" ? p.reading
                                              : ["listening", "live", "preview", "sizing"].contains(state)
@@ -782,8 +865,11 @@ final class HUD {
             setWords("", "")
             wave.reset()
             noteText = ""
+            noteTimer?.invalidate()
+            wrapNote(false)
             decorate()
             if dotPulses { pulse() }
+            if !carried.isEmpty { note(carried, message: true) }
         case "live", "preview", "sizing":
             let parts = detail.components(separatedBy: "\u{1}")
             setWords(parts[0], parts.count > 1 ? parts[1] : "")
@@ -795,12 +881,28 @@ final class HUD {
                 watchdog = Timer.scheduledTimer(withTimeInterval: 15, repeats: false) { [weak self] _ in self?.fade() }
             }
         case "transcribing", "loading":
+            if !HUD.keepsWords(after: wasNotice ? "notice" : "") { setWords("", "") }  // a notice isn't your words
             decorate()
             pulse()  // the words so far stay until the final text arrives
         case "reading":
             decorate()
             setWords(detail, "")
             if detail.isEmpty { pulse() }  // the first sentence is still being made
+        case "notice":  // a still dot in the working colour, the message, then what waited behind it, or it fades
+            decorate()
+            setWords(detail, "")
+            hideTimer = Timer.scheduledTimer(withTimeInterval: HUD.noticeSeconds(detail), repeats: false) { [weak self] _ in
+                guard let self else { return }
+                let next = self.waiting
+                self.waiting = nil
+                guard let next, next.0 != "done" else {  // done: the words are typed already
+                    self.state = "hide"  // at once: a line during the fade is shown, not kept waiting
+                    return self.fade()
+                }
+                self.state = "notice shown"  // so it doesn't wait again
+                self.setWords("", "")  // the notice's text isn't the words of what comes next
+                self.show(next.0, next.1)
+            }
         default:  // done
             decorate()
             if !detail.isEmpty { setWords(detail, "") }
@@ -900,16 +1002,89 @@ final class HUD {
         if state != "hide" && !hintRow.isHidden { decorate(); resize() }
     }
 
-    /// A note in the hint row for 2 seconds ("Esc again to cancel").
-    func note(_ text: String) {
+    /// A note in the hint row while dictating: ours for 2 seconds on one line ("Esc again to cancel",
+    /// WAUDIO_PILL_HINT), or a message (WAUDIO_PILL_NOTE: the microphone switched…) for HUD.noticeSeconds
+    /// on up to two lines. Not read out by VoiceOver: the microphone would hear it (the backend shows the
+    /// message again as a notice when the dictation ends, and that one is read out).
+    func note(_ text: String, message: Bool = false) {
         noteText = text
+        wrapNote(message)
         noteTimer?.invalidate()
-        noteTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: false) { [weak self] _ in
+        noteTimer = Timer.scheduledTimer(withTimeInterval: message ? HUD.noticeSeconds(text) : 2, repeats: false) { [weak self] _ in
             guard let self else { return }
             self.noteText = ""
+            self.wrapNote(false)  // the microphone and keys again: one line
             if self.state != "hide" { self.decorate(); self.resize() }
         }
         if state != "hide" { decorate(); resize() }
+    }
+
+    /// The hint row: a message wraps onto a second line; the microphone and keys (and our short notes)
+    /// stay one line, cut in the middle.
+    private func wrapNote(_ wrap: Bool) {
+        noteWraps = wrap
+        hintRow.cell?.usesSingleLineMode = !wrap
+        hintRow.cell?.wraps = wrap
+        hintRow.cell?.truncatesLastVisibleLine = wrap
+        hintRow.maximumNumberOfLines = wrap ? 2 : 1
+        hintRow.lineBreakMode = wrap ? .byWordWrapping : .byTruncatingMiddle
+        hintRow.preferredMaxLayoutWidth = wrap ? textMax.constant : 0
+    }
+
+    /// A line from the backend for the hint row or VoiceOver -> what it is (mic, hint: a short note of
+    /// ours, note: a message, announce: VoiceOver only) and its text; nil for any other line.
+    static func pillMessage(_ line: String) -> (kind: String, text: String)? {
+        for (prefix, kind) in [("WAUDIO_PILL_MIC=", "mic"), ("WAUDIO_PILL_HINT=", "hint"),
+                               ("WAUDIO_PILL_NOTE=", "note"), ("WAUDIO_ANNOUNCE=", "announce")] where line.hasPrefix(prefix) {
+            return (kind, String(line.dropFirst(prefix.count)))
+        }
+        return nil
+    }
+
+    /// The states the pill shows (any other hides it).
+    static func shows(_ state: String) -> Bool {
+        ["listening", "live", "transcribing", "loading", "done", "preview", "sizing", "reading", "notice"].contains(state)
+    }
+
+    /// VoiceOver reads a notice out.
+    static func readsOut(_ state: String) -> Bool { state == "notice" }
+
+    /// The lines that wait behind a notice until it has been shown its time: work going on (a stopped
+    /// dictation finishing — its live words, transcribing — its words done). A new dictation, reading aloud, another notice or a hide don't.
+    static func defers(_ state: String) -> Bool { ["live", "transcribing", "loading", "done"].contains(state) }
+
+    /// Transcribing / loading keep the words shown so far (your dictation's), never a notice's text.
+    static func keepsWords(after state: String) -> Bool { state != "notice" }
+
+    /// What a notice that replaced `state` gives way to after its time: work still going on comes back as
+    /// transcribing (its words are not the notice's), anything else (done, listening, hide…) doesn't.
+    static func resumes(_ state: String) -> String? {
+        ["transcribing", "loading"].contains(state) ? state : state == "live" ? "transcribing" : nil
+    }
+
+    /// How long a notice stays: long enough to read it at about 15 characters a second, at least 3.5 s,
+    /// at most 8 s (the menu-bar menu keeps it 30 s).
+    static func noticeSeconds(_ text: String) -> TimeInterval {
+        min(8, max(3.5, 1.5 + Double(text.count) / 15))
+    }
+
+    /// VoiceOver reads a message out (a notice; WAUDIO_ANNOUNCE while reading aloud), whether or not the
+    /// pill is on or shown.
+    static func announce(_ text: String) {
+        guard !text.isEmpty else { return }
+        NSAccessibility.post(element: NSApp as Any, notification: .announcementRequested,
+                             userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+    }
+
+    /// A notice wraps onto a second line and keeps its start (cut at the end); dictated words stay on
+    /// one line and keep their end (the newest words).
+    private func wrapWords(_ wrap: Bool) {
+        text.cell?.usesSingleLineMode = !wrap
+        text.cell?.wraps = wrap
+        text.cell?.truncatesLastVisibleLine = wrap
+        text.maximumNumberOfLines = wrap ? 2 : 1
+        text.lineBreakMode = wrap ? .byWordWrapping : .byTruncatingHead
+        text.preferredMaxLayoutWidth = wrap ? textMax.constant : 0
     }
 
     /// The words (and hints) are half as transparent as the background: HUD.alphas.
@@ -919,7 +1094,7 @@ final class HUD {
         words = (firm, unfinished)
         let p = palette, font = text.font ?? .systemFont(ofSize: 13)
         let para = NSMutableParagraphStyle()
-        para.lineBreakMode = .byTruncatingHead
+        para.lineBreakMode = text.lineBreakMode  // wrapWords: a notice wraps, dictated words keep their end
         let line = NSMutableAttributedString(string: firm, attributes: [
             .font: font, .foregroundColor: HUD.rgb(p.fg, wordAlpha), .paragraphStyle: para])
         if !unfinished.isEmpty {
@@ -949,7 +1124,7 @@ final class HUD {
         }
         box.layoutSubtreeIfNeeded()
         let w = max(s.height, outer.fittingSize.width + 2 * s.pad)
-        let h = HUD.pillHeight(line: s.height, fitting: outer.fittingSize.height, pad: s.vpad, oneLine: wave.isHidden && hintRow.isHidden)
+        let h = HUD.pillHeight(line: s.height, fitting: outer.fittingSize.height, pad: s.vpad, oneLine: wave.isHidden && hintRow.isHidden && state != "notice")
         place(NSSize(width: w, height: h))
     }
 
@@ -1051,6 +1226,10 @@ final class HUD {
             stopFollowing()
             generation += 1
             state = "preview"
+            wrapWords(false)
+            noteTimer?.invalidate()
+            noteText = ""
+            wrapNote(false)
             dot.layer?.removeAllAnimations()
             dot.layer?.backgroundColor = HUD.rgb(palette.listening).cgColor
             setWords("Drag me where the pill should sit", "")
@@ -1215,11 +1394,301 @@ final class HUD {
     }
 }
 
+// MARK: - The owner's Allow / Deny
+
+/// A program's ask (a session grant, a plugin's action that changes something), from `WAUDIO_ASK {json}`:
+/// {id, title, text, allow (its label), remember (a third button's label, or ""), timeout (s)}. Drawn here, not by
+/// AppleScript, in the settings window's colours; a line "Code: a-b-c" of its text shows as three word chips, the
+/// thing to compare. Deny is the default (Return, Escape, the close button), and no answer in time is a Deny. The
+/// engine hears `WAUDIO_ANSWER {"id", "shown": true}` once it is up, then `{"id", "button": "allow" | "remember" |
+/// "deny" | null (gave up)}`. One at a time (the engine asks one at a time). Never logged: an action's params may
+/// hold what a program would type.
+final class AskWindow: NSWindow {
+    var onEscape: (() -> Void)?
+    override func cancelOperation(_ sender: Any?) { onEscape?() }  // Escape (and ⌘.)
+}
+
+final class OwnerAsk: NSObject, NSWindowDelegate {
+    var send: ((String) -> Void)?
+    private var window: NSWindow?
+    private var id = ""
+    private var timer: Timer?
+    private var deadline = Date()
+    private var total: TimeInterval = 1
+    private var countdown: NSTextField?
+    private var bar: NSView?
+    private var barWidth: NSLayoutConstraint?
+    private var track: NSView?
+
+    private struct Palette { let bg, chip, line, fg, muted, dim, primary, ink: UInt32 }
+    // frontend/css/tokens.css: --bg-elev / --bg-deep / --line / --fg / --fg-muted / --fg-dim / --primary / --primary-ink
+    private static let light = Palette(bg: 0xFBF9F2, chip: 0xEBE8DD, line: 0xD9D3C0, fg: 0x18171A, muted: 0x4E4A40,
+                                       dim: 0x8A857A, primary: 0xC96442, ink: 0xFBF7EE)
+    private static let dark = Palette(bg: 0x242019, chip: 0x141210, line: 0x3A352B, fg: 0xF2EFE6, muted: 0xC4BEB0,
+                                      dim: 0x8E887A, primary: 0xE07A55, ink: 0x1B1916)
+
+    private static func rgb(_ hex: UInt32) -> NSColor {
+        NSColor(srgbRed: CGFloat(hex >> 16 & 0xFF) / 255, green: CGFloat(hex >> 8 & 0xFF) / 255,
+                blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
+    }
+
+    /// "Code: willow-sage-olive" → ["willow", "sage", "olive"]; any other line → nil.
+    static func codeWords(_ line: String) -> [String]? {
+        let t = line.trimmingCharacters(in: .whitespaces)
+        guard t.hasPrefix("Code: ") else { return nil }
+        let words = t.dropFirst(6).split(separator: "-").map(String.init)
+        guard words.count == 3, words.allSatisfy({ !$0.isEmpty && $0.allSatisfy { $0.isLetter && $0.isLowercase } })
+        else { return nil }
+        return words
+    }
+
+    func show(_ json: String) {
+        guard let d = json.data(using: .utf8),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let id = o["id"] as? String else { return }
+        if window != nil { answer(nil) }  // (never two: the older one gave up)
+        self.id = id
+        let title = o["title"] as? String ?? ""
+        let text = o["text"] as? String ?? ""
+        let allowLabel = (o["allow"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "Allow"
+        let remember = o["remember"] as? String ?? ""
+        total = max(5, min(600, (o["timeout"] as? Double) ?? 120))
+        deadline = Date().addingTimeInterval(total)
+
+        let darkMode = NSApp.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let p = darkMode ? OwnerAsk.dark : OwnerAsk.light
+        let c = OwnerAsk.rgb
+
+        let w = AskWindow(contentRect: NSRect(x: 0, y: 0, width: 440, height: 200),
+                         styleMask: [.titled, .closable, .fullSizeContentView], backing: .buffered, defer: false)
+        w.titlebarAppearsTransparent = true
+        w.titleVisibility = .hidden
+        w.title = "\(appName): \(title)"
+        w.isMovableByWindowBackground = true
+        w.backgroundColor = c(p.bg)
+        w.appearance = NSAppearance(named: darkMode ? .darkAqua : .aqua)
+        w.level = .floating
+        w.isReleasedWhenClosed = false
+        w.delegate = self
+        w.onEscape = { [weak self] in self?.answer("deny") }
+        w.standardWindowButton(.miniaturizeButton)?.isHidden = true
+        w.standardWindowButton(.zoomButton)?.isHidden = true
+
+        func label(_ s: String, size: CGFloat, weight: NSFont.Weight = .regular, color: UInt32) -> NSTextField {
+            let f = NSTextField(wrappingLabelWithString: s)
+            f.font = .systemFont(ofSize: size, weight: weight)
+            f.textColor = c(color)
+            f.isSelectable = false
+            f.preferredMaxLayoutWidth = 336
+            return f
+        }
+
+        // head: the app's icon, whose ask it is, and what it is about
+        let icon = NSImageView(image: NSApp.applicationIconImage ?? NSImage())
+        icon.translatesAutoresizingMaskIntoConstraints = false
+        icon.widthAnchor.constraint(equalToConstant: 44).isActive = true
+        icon.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        let who = label(appName, size: 11, weight: .medium, color: p.dim)
+        let head = label(title, size: 15, weight: .semibold, color: p.fg)
+        let names = NSStackView(views: [who, head])
+        names.orientation = .vertical
+        names.alignment = .leading
+        names.spacing = 1
+        let top = NSStackView(views: [icon, names])
+        top.orientation = .horizontal
+        top.alignment = .centerY
+        top.spacing = 12
+
+        var rows: [NSView] = [top]
+        for para in text.components(separatedBy: "\n\n") where !para.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if let words = OwnerAsk.codeWords(para) {
+                let caption = label("Its code", size: 12, weight: .medium, color: p.dim)
+                let chips = NSStackView(views: words.map { word in
+                    let chip = NSTextField(labelWithString: word)
+                    chip.font = .systemFont(ofSize: 17, weight: .semibold)
+                    chip.textColor = c(p.fg)
+                    chip.alignment = .center
+                    let box = NSView()
+                    box.wantsLayer = true
+                    box.layer?.backgroundColor = c(p.chip).cgColor
+                    box.layer?.borderColor = c(p.line).cgColor
+                    box.layer?.borderWidth = 1
+                    box.layer?.cornerRadius = 8
+                    chip.translatesAutoresizingMaskIntoConstraints = false
+                    box.addSubview(chip)
+                    NSLayoutConstraint.activate([
+                        chip.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 14),
+                        chip.trailingAnchor.constraint(equalTo: box.trailingAnchor, constant: -14),
+                        chip.topAnchor.constraint(equalTo: box.topAnchor, constant: 7),
+                        chip.bottomAnchor.constraint(equalTo: box.bottomAnchor, constant: -7)])
+                    return box
+                })
+                chips.orientation = .horizontal
+                chips.spacing = 8
+                let block = NSStackView(views: [caption, chips])
+                block.orientation = .vertical
+                block.alignment = .leading
+                block.spacing = 8
+                rows.append(block)
+            } else {
+                rows.append(label(para, size: 13, color: p.muted))
+            }
+        }
+
+        // how long it waits: a thin bar that shortens, and the time left
+        let track = NSView()
+        track.wantsLayer = true
+        track.layer?.backgroundColor = c(p.line).cgColor
+        track.layer?.cornerRadius = 1.5
+        let bar = NSView()
+        bar.wantsLayer = true
+        bar.layer?.backgroundColor = c(p.dim).cgColor
+        bar.layer?.cornerRadius = 1.5
+        track.translatesAutoresizingMaskIntoConstraints = false
+        bar.translatesAutoresizingMaskIntoConstraints = false
+        track.addSubview(bar)
+        let barWidth = bar.widthAnchor.constraint(equalToConstant: 380)
+        NSLayoutConstraint.activate([
+            track.heightAnchor.constraint(equalToConstant: 3), track.widthAnchor.constraint(equalToConstant: 380),
+            bar.leadingAnchor.constraint(equalTo: track.leadingAnchor), bar.topAnchor.constraint(equalTo: track.topAnchor),
+            bar.bottomAnchor.constraint(equalTo: track.bottomAnchor), barWidth])
+        let countdown = label("", size: 11, color: p.dim)
+        let timing = NSStackView(views: [track, countdown])
+        timing.orientation = .vertical
+        timing.alignment = .leading
+        timing.spacing = 6
+        rows.append(timing)
+
+        // buttons: Deny (Return, Escape) and Allow, drawn flat in the page's colours; a remember button before them
+        func button(_ title: String, filled: Bool, action: Selector) -> NSButton {
+            let b = NSButton(title: title, target: self, action: action)
+            b.isBordered = false
+            b.wantsLayer = true
+            b.layer?.cornerRadius = 8
+            b.layer?.backgroundColor = filled ? c(p.primary).cgColor : NSColor.clear.cgColor
+            b.layer?.borderColor = c(filled ? p.primary : p.line).cgColor
+            b.layer?.borderWidth = 1
+            b.attributedTitle = NSAttributedString(string: title, attributes: [
+                .foregroundColor: c(filled ? p.ink : p.fg), .font: NSFont.systemFont(ofSize: 13, weight: .medium)])
+            b.translatesAutoresizingMaskIntoConstraints = false
+            b.heightAnchor.constraint(equalToConstant: 30).isActive = true
+            b.widthAnchor.constraint(greaterThanOrEqualToConstant: 84).isActive = true
+            b.setAccessibilityLabel(title)
+            return b
+        }
+        let deny = button("Deny", filled: false, action: #selector(pressedDeny))
+        deny.keyEquivalent = "\r"
+        let allow = button(allowLabel, filled: true, action: #selector(pressedAllow))
+        let row = NSStackView(views: [NSView(), deny, allow])  // (a spacer first: the buttons sit right)
+        row.orientation = .horizontal
+        row.spacing = 8
+        row.translatesAutoresizingMaskIntoConstraints = false
+        row.widthAnchor.constraint(equalToConstant: 380).isActive = true
+        if !remember.isEmpty {  // its own row, the whole width: a long label never squeezes Deny and Allow
+            let r = button(remember, filled: false, action: #selector(pressedRemember))
+            r.widthAnchor.constraint(equalToConstant: 380).isActive = true
+            (r.cell as? NSButtonCell)?.lineBreakMode = .byTruncatingTail
+            let both = NSStackView(views: [r, row])
+            both.orientation = .vertical
+            both.spacing = 8
+            rows.append(both)
+        } else {
+            rows.append(row)
+        }
+
+        let stack = NSStackView(views: rows)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 16
+        stack.setCustomSpacing(20, after: top)
+        stack.edgeInsets = NSEdgeInsets(top: 34, left: 30, bottom: 24, right: 30)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let content = NSView()
+        content.wantsLayer = true
+        content.layer?.backgroundColor = c(p.bg).cgColor
+        content.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: content.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            content.widthAnchor.constraint(equalToConstant: 440)])
+        w.contentView = content
+        w.setContentSize(content.fittingSize)
+        if let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }) ?? NSScreen.main {
+            let f = screen.visibleFrame, s = w.frame.size
+            w.setFrameOrigin(NSPoint(x: f.midX - s.width / 2, y: f.midY - s.height / 2 + f.height * 0.12))
+        }
+        self.window = w
+        self.countdown = countdown
+        self.bar = bar
+        self.barWidth = barWidth
+        self.track = track
+        tick()
+        timer = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) { [weak self] _ in self?.tick() }
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
+        w.makeFirstResponder(deny)
+        NSAccessibility.post(element: w, notification: .windowCreated)
+        reply(["id": id, "shown": true])
+    }
+
+    private func tick() {
+        let left = deadline.timeIntervalSinceNow
+        if left <= 0 { answer(nil); return }
+        let s = Int(left.rounded(.up))
+        countdown?.stringValue = "Counts as Deny in \(s / 60):\(String(format: "%02d", s % 60)) if you don't answer"
+        barWidth?.constant = CGFloat(380 * max(0, left / total))
+    }
+
+    /// `WAUDIO_ASK_END <id>`: the engine stopped waiting (the panel came too late, and the plain dialog asked): it
+    /// goes with no answer of its own.
+    func end(_ body: String) {
+        guard window != nil, body.trimmingCharacters(in: .whitespaces) == id else { return }
+        let w = window
+        window = nil
+        timer?.invalidate()
+        timer = nil
+        w?.orderOut(nil)
+    }
+
+    @objc private func pressedAllow() { answer("allow") }
+    @objc private func pressedDeny() { answer("deny") }
+    @objc private func pressedRemember() { answer("remember") }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool { answer("deny"); return false }
+
+    private func answer(_ button: String?) {
+        guard let w = window else { return }
+        window = nil
+        timer?.invalidate()
+        timer = nil
+        w.orderOut(nil)
+        reply(["id": id, "button": button ?? NSNull()])
+    }
+
+    private func reply(_ o: [String: Any]) {
+        guard let d = try? JSONSerialization.data(withJSONObject: o), let s = String(data: d, encoding: .utf8) else { return }
+        send?("WAUDIO_ANSWER " + s)
+    }
+}
+
 // MARK: - main
 
 signal(SIGPIPE, SIG_IGN)  // a write to an exited backend must not kill the app
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
+// kill, Ctrl-C and a closed terminal end the app the way Quit does: applicationWillTerminate closes the backend's
+// stdin (its own quit runs, up to 4 s), then SIGTERM, then SIGKILL after 5 s, so no engine is left running without its app
+var signalSources: [DispatchSourceSignal] = []
+for sig in [SIGTERM, SIGINT, SIGHUP] {
+    signal(sig, SIG_IGN)  // before the source: the default action would end the app without a word
+    let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+    source.setEventHandler { NSApp.terminate(nil) }
+    source.resume()
+    signalSources.append(source)
+}
 app.setActivationPolicy(.accessory)  // menu bar only; the Python side draws the menu-bar icon
 app.run()
+

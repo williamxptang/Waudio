@@ -24,7 +24,7 @@ try {
   await js(`[...document.querySelectorAll('.filters .chip')].find(e => e.textContent.startsWith('Young')).click()`); await settle();
   out.unfiltered = await js(cards);
   // keys on a card's own buttons are theirs: Enter on the age switch doesn't choose the card
-  await js(`const b = [...document.querySelector('[data-voice="high-elf[Cal]"]').querySelectorAll('.mini-seg button')][0];
+  await js(`const b = [...document.querySelector('[data-voice="tin-robot[Cal]"]').querySelectorAll('.mini-seg button')][0];
     b.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))`); await sleep(1000);
   out.chosenAfterKey = await js(`return document.querySelector('.vcard.on')?.dataset.voice`);
   // choose a card by clicking it

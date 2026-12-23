@@ -17,7 +17,10 @@ log = logging.getLogger("waudio")
 
 class LocalServer(ThreadingHTTPServer):
     """ThreadingHTTPServer without its hostname lookup: HTTPServer.server_bind asks socket.getfqdn()
-    for a name nothing here uses, and on a Mac whose DNS is slow to answer that takes ~30 s."""
+    for a name nothing here uses, and on a Mac whose DNS is slow to answer that takes ~30 s. Its queue holds a burst of
+    callers while the app is busy: a settings page asks for its ~25 files at once, and with Python's queue of 5 a busy
+    app had the rest reset (a script of the page not loaded, the page stuck on "Connecting…")."""
+    request_queue_size = 128
 
     def server_bind(self):
         socketserver.TCPServer.server_bind(self)

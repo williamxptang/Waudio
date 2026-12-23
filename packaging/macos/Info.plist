@@ -33,8 +33,9 @@
             <key>NSRequiredContext</key><dict/>
         </dict>
     </array>
-    <!-- read by Host.swift; filled in by build_app.sh -->
+    <!-- filled in by build_app.sh. WAPython is read by Host.swift; WASource (the checkout this was built from) is
+         information only: the app runs the code in its own Contents/Resources/app -->
     <key>WAPython</key><string>__PYTHON__</string>
-    <key>WAProject</key><string>__PROJECT__</string>
+    <key>WASource</key><string>__SOURCE__</string>
 </dict>
 </plist>

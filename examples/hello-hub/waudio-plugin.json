@@ -1,0 +1,20 @@
+{
+  "id": "examples.hello-hub",
+  "name": "Hello, hub",
+  "version": "1.0.0",
+  "waudio_api": ">=1,<2",
+  "description": "An example plugin that uses all four of the hub's services: the LLM, read-aloud, dictation and page reading.",
+  "private": false,
+  "run": ["python3", "plugin.py"],
+  "uses": {"required": ["llm", "tts", "asr", "ocr"], "optional": ["speak"]},
+  "devices": [],
+  "actions": [
+    {"id": "ask", "label": "Ask the LLM to say hello", "kind": "action", "audible": false, "changes_state": false},
+    {"id": "speak", "label": "Say hello on this Mac", "kind": "action", "audible": true, "changes_state": false},
+    {"id": "round-trip", "label": "Read aloud, then write down what was said", "kind": "job", "audible": false,
+     "changes_state": false},
+    {"id": "read-page", "label": "Read the sample page", "kind": "action", "audible": false, "changes_state": false},
+    {"id": "save-note", "label": "Save today's greeting", "kind": "action", "audible": false, "changes_state": true}
+  ],
+  "settings": {"greeting": {"type": "string", "title": "What to say", "default": "Hello from a plugin."}}
+}

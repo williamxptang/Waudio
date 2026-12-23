@@ -4,6 +4,7 @@ macOS (the speaker's and a model worker's threads do), and a model worker keeps 
 
   python3 backend/tests/test_priority.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import ctypes, sys, threading
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -98,11 +99,11 @@ def a_model_worker_wires_what_it_loaded_and_runs_urgently():
         def __init__(self, start):
             self.w = mx.ones((32, 1024, 1024), dtype=mx.float16); mx.eval(self.w); self.info = {}
     inp, out = io.BytesIO(), io.BytesIO()
-    protocol.send(inp, {"op": "start", "kind": "x"}); protocol.send(inp, {"op": "quit"}); inp.seek(0)
+    protocol.send(inp, {"op": "start", "kind": "x", "protocol": protocol.PROTOCOL}); protocol.send(inp, {"op": "quit"}); inp.seek(0)
     mx.set_wired_limit(0)
     seen = {}
     real_serve = worker.serve
-    worker.serve = lambda handlers, i, o: (seen.setdefault("qos", qos_here() if sys.platform == "darwin" else None), real_serve({"x": Loads}, inp, out))
+    worker.serve = lambda handlers, i, o, **kw: (seen.setdefault("qos", qos_here() if sys.platform == "darwin" else None), real_serve({"x": Loads}, inp, out))
     t = threading.Thread(target=lambda: worker.main({"x": Loads}))
     import os
     saved = os.dup(1)

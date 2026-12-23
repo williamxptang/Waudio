@@ -27,10 +27,16 @@ dependencies = [
 vad = ["silero-vad>=6.0", "onnxruntime>=1.20"]
 # Experimental: reading pages (OCR) and the Developer harness.
 ocr = ["mlx-vlm>=0.8", "opencv-python-headless>=4.10", "onnxruntime>=1.20", "PyYAML>=6.0"]
+# Reading PDFs aloud (engine/pdftext.py; the API's pdf command).
+pdf = ["pypdf>=7.0"]
 
 [tool.setuptools]
 package-dir = { "" = "backend" }
 packages = { find = { where = ["backend"], include = ["waudio*"] } }
+
+[tool.setuptools.package-data]
+# data files the code reads at run time (a wheel takes only .py files unless listed here)
+waudio = ["modelserver/contract.json", "hub/server_contract.json"]
 
 [tool.setuptools.dynamic]
 version = { attr = "waudio.__version__" }

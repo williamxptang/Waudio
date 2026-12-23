@@ -7,6 +7,10 @@ just before a piece goes to the model (the pill still shows the text as written)
 Only money with a scale (k, m, mn, bn, b, tn, or the word: thousand … trillion), and "bn" / "tn" after a
 number on their own ("m" and "k" alone are metres and kilos too). Plain amounts ("$12.99") are left to the
 model, which reads those well.
+
+In Chinese and Japanese (not English, which the models read well) brackets become pauses and citation marks go:
+    人工智能（AI）的发展 -> 人工智能，AI，的发展      【重要】请注意 -> 重要，请注意      研究表明[1]，-> 研究表明，
+Quotation marks (「」『』) stay. language() says which a piece is in; Breeze's accent line goes by it too.
 """
 import re
 
@@ -39,3 +43,52 @@ def money(text):
         return text
     text = MONEY.sub(_money, text)
     return BARE.sub(lambda m: f"{m.group(1)} {SCALES[m.group(2).lower()]}", text)
+
+
+HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+KANA = re.compile(r"[\u3041-\u3096\u30a1-\u30fa\u30fc\uff66-\uff9f]")  # hiragana, katakana (also half-width) and ー, not ・
+LATIN_WORD = re.compile(r"[A-Za-z]+")
+_NAMES = lambda names: "|".join(re.escape(n) for n in sorted(set(names), key=len, reverse=True))
+WRITTEN_OUT = re.compile(rf"\d[\d,.]*\s(?:{_NAMES(SCALES.values())})(?:\s(?:{_NAMES(CURRENCIES.values())}))?")  # money()'s own
+
+
+def language(text):
+    """"ja" (it has kana) or "zh" for a piece with more Chinese characters and kana than English
+    words (not counting the ones money() wrote out), None for anything else (English, Korean …: read as it always was)."""
+    text = text or ""
+    kana, han = len(KANA.findall(text)), len(HAN.findall(text))
+    english = LATIN_WORD.findall(WRITTEN_OUT.sub(" ", text))
+    if not kana + han or kana + han <= len(english):
+        return None
+    return "ja" if kana else "zh"
+
+
+OPEN, CLOSE = "（([［【〔", "）)]］】〕"
+CITATION = re.compile(r"[\[［【]\s*(?:\d{1,3}(?:\s*[,，、\-–]\s*\d{1,3})*|[a-z])\s*[\]］】]")  # [1] [1, 2] ［12］ 【3】 [a]
+PAIR = re.compile(rf"[{re.escape(OPEN)}]([^{re.escape(OPEN + CLOSE)}]*)[{re.escape(CLOSE)}]")  # an innermost pair
+STRAY = re.compile(rf"[{re.escape(OPEN + CLOSE)}]")
+SAYABLE = re.compile(r"[^\W_]")
+NO_COMMA_AFTER = "。！？；：、，,.!?;:「『“‘…‥—～~"
+NO_COMMA_BEFORE = "。！？；：、，,.!?;:」』”’…‥—～~"
+
+
+def brackets(text):
+    """Brackets in a Chinese or Japanese piece -> commas (a pause either side), citation marks and brackets
+    with nothing to say dropped; other pieces as they were."""
+    if not text or language(text) is None:
+        return text
+    text = CITATION.sub("", text)
+    while True:  # innermost pair first, so nested ones come apart too
+        said = PAIR.sub(lambda m: f"，{m[1].strip()}，" if SAYABLE.search(m[1]) else "", text)
+        if said == text:
+            break
+        text = said
+    text = STRAY.sub("，", text)  # one the sentence split cut from its partner
+    text = re.sub(r"\s*，[\s，]*", "，", text)
+    text = re.sub(rf"(?:^|(?<=[{re.escape(NO_COMMA_AFTER)}]))，|，(?=[{re.escape(NO_COMMA_BEFORE)}]|$)", "", text)
+    return text
+
+
+def said(text):
+    """The piece as it goes to the voice model."""
+    return brackets(money(text))

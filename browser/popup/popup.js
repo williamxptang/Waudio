@@ -7,6 +7,7 @@ let tab;
 const wa = req => chrome.runtime.sendMessage({ type: 'wa', req }).catch(() => null);
 const toTab = m => chrome.tabs.sendMessage(tab.id, m).catch(() => null);
 let gender = 'all', voices = [], tags = {}, personas = [], moods = [], paceOk = false;  // tags: each voice's sex, default… as the app reads them
+let appVoice = '', moodAges = {}, defaultAge = 'Adult';  // the app's own voice; the ages each mood is for (none listed: every age)
 // a site's speed, sent as each part's pace (the app says "pace": true when it takes one); Normal sends none
 const SPEEDS = [['0.7', 'Very slow ×0.70'], ['0.85', 'Slow ×0.85'], ['', 'Normal ×1.00'], ['1.15', 'Fast ×1.15'],  // slowest first
   ['1.3', 'Very fast ×1.30'], ['1.5', 'Extra fast ×1.50']];
@@ -23,6 +24,15 @@ function saveSite(patch) {  // one after another: two quick changes must not bot
     await chrome.storage.local.set({ readSites: all });
   }).catch(() => {});
   return saving;
+}
+
+// the moods for the chosen voice: those the app gives its age (reader.js never sends another); the site's mood stays
+// saved while a voice it doesn't suit is chosen, and shows again with one it suits
+function fillMoods(voice, chosen) {
+  const age = tags[voice || appVoice]?.age || defaultAge;
+  const fit = moods.filter(n => !Array.isArray(moodAges[n]) || moodAges[n].includes(age));
+  $('mood').innerHTML = `<option value="">No mood</option>` + fit.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
+  $('mood').value = fit.includes(chosen) ? chosen : '';
 }
 
 function fillVoices(chosen) {
@@ -56,9 +66,12 @@ async function readRefresh() {
     const v = await wa({ cmd: 'voices' });
     voices = v?.voices || [];
     tags = v?.tags || {};
+    appVoice = v?.voice || '';
     const pr = await wa({ cmd: 'personas' });
     personas = pr?.personas || [];
     moods = pr?.moods || [];  // none: an app without moods.json, or from before moods
+    moodAges = pr?.mood_ages || {};  // an app from before ages: every mood for every voice
+    defaultAge = pr?.default_age || 'Adult';  // a voice with no age is this (the app's, "Adult" before it said)
     paceOk = pr?.pace === true;  // an app from before 0.4.48 doesn't take a pace
   }
   const s = (await readSite())[host] || {};
@@ -66,8 +79,7 @@ async function readRefresh() {
   $('persona').innerHTML = `<option value="">The voice's own persona</option><option value="-">No persona</option>` +
     personas.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
   $('persona').value = s.persona || '';
-  $('mood').innerHTML = `<option value="">No mood</option>` + moods.map(n => `<option value="${esc(n)}">${esc(n)}</option>`).join('');
-  $('mood').value = moods.includes(s.mood) ? s.mood : '';
+  fillMoods(s.voice, s.mood);
   $('mood').hidden = !moods.length;
   $('speed').innerHTML = SPEEDS.map(([v, l]) => `<option value="${v}">${l}</option>`).join('');
   $('speed').value = SPEEDS.some(([v]) => v && Number(v) === s.pace) ? String(s.pace) : '';
@@ -97,7 +109,11 @@ $('gender').addEventListener('click', e => {
   document.querySelectorAll('#gender button').forEach(b => b.classList.toggle('on', b.dataset.g === gender));
   fillVoices($('voice').value);
 });
-$('voice').addEventListener('change', e => saveSite({ voice: e.target.value }));
+$('voice').addEventListener('change', async e => {
+  const voice = e.target.value;
+  await saveSite({ voice });
+  fillMoods(voice, ((await readSite())[hostOf(tab.url)] || {}).mood);  // the moods that suit this voice's age
+});
 $('persona').addEventListener('change', e => saveSite({ persona: e.target.value }));
 $('mood').addEventListener('change', e => saveSite({ mood: e.target.value }));
 $('speed').addEventListener('change', e => saveSite({ pace: e.target.value ? Number(e.target.value) : null }));

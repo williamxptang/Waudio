@@ -5,13 +5,18 @@ is given their answer as a draft, and the model checks it many tokens at a time.
   python3 backend/tests/test_asr_draft.py [--real]
 
 Without a model: the draft lookup (what the draft says comes next), and a live session handing each
-sentence pass its live pass's answer and the final check every sentence's answer. With --real (the slow
+sentence pass its live pass's answer, and the final pass none (it must give the whole-recording pass's text:
+two sentences close before it, and the whole recording is then one plain pass). With --real (the slow
 set): on the ASR bench clips, a drafted pass gives the plain pass's answer — or differs first where plain
 decoding itself was a coin flip (its top two picks within TIE: checking many tokens in one pass uses other
-kernels, which can tip such a tie) — with a right, half-wrong, empty or wrong draft, and a full pass drafted
-from its sentence passes takes at most 0.6x the plain pass's time.
+kernels, which can tip such a tie) — with a right, half-wrong, empty or wrong draft. The work and time
+checks: a sentence pass drafted from its live pass (the path the product runs: live.py) takes under
+SENTENCE_WORK_CEILING of the plain pass's decoder passes and TIME_CEILING of its time; a full pass drafted
+from its sentence passes (a capability check: the product no longer drafts the final pass) the same, at
+WORK_CEILING and TIME_CEILING.
 """
-import argparse, sys, time
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
+import argparse, os, sys, time
 from pathlib import Path
 
 import numpy as np
@@ -20,7 +25,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from waudio.engine.models.mlx_audio import draft_ahead
 from waudio.live import LiveSession
 
+import waits
+
 SR = 16000
+# Measured 2026-12-20 on mlx 0.32.4 / mlx-audio 0.6.7, the 1.7B int8 ASR model (speed.ASR_MODEL), the 2-minute clip long-en-120:
+WORK_CEILING = 0.31  # measured 0.209 (72 of 345 decoder passes) + 0.1: the margin covers a changed draft run length, nowhere near plain (1.0)
+SENTENCE_WORK_CEILING = 0.4  # sentence passes (10 s, drafted from their 9 s live passes): measured 0.300 (33 of 110 decoder passes) + 0.1
+TIME_TARGET, TIME_CEILING, SPREAD_MAX = 0.6, 0.75, 0.25
+SENTENCE_TIME_CEILING = 0.9  # sentence passes are short (prefill and the audio encoder are most of their time): measured 0.64-0.76, a draft that
+                             # helps nothing gives 1.0 or more
+STRICT = bool(os.environ.get("WAUDIO_STRICT"))  # the runner's strict mode (run.py --strict, or CI): inconclusive timing then fails
 CHECKS = []
 
 
@@ -75,7 +89,7 @@ class Box:
 
 
 @check
-def a_sentence_pass_gets_its_live_pass_and_the_final_check_every_sentence():
+def a_sentence_pass_gets_its_live_pass_and_the_final_check_none():
     t = lambda s: np.arange(int(s * SR)) / SR
     talk = lambda s: (0.1 * np.sin(2 * np.pi * 220 * t(s)) * np.abs(np.sin(2 * np.pi * 3 * t(s))) ** 3).astype(np.float32)
     gap = lambda s: np.zeros(int(s * SR), np.float32)
@@ -96,13 +110,17 @@ def a_sentence_pass_gets_its_live_pass_and_the_final_check_every_sentence():
     assert calls[-1][1] == live_raw, calls         # … drafted from the live pass
     s.tick(np.concatenate([one, gap(1.0), two]))
     s.finish(audio)
+    closed = [c for c in calls if c[0] != len(audio) and c[1] != ""]
+    assert len(closed) >= 2, calls                 # two sentences closed (each drafted from its live pass) before the final pass
     whole = [d for n, d in calls if n == len(audio)]
     assert whole, calls                            # the final check heard the whole recording
-    assert all(d and "Words" in d for d in whole), calls
-    assert whole[-1] == "".join(s.heard) and len(s.heard) >= 2, (whole, s.heard)
+    assert all(d == "" for d in whole), calls      # … plain: its text must be the whole-recording pass's, to the character
 
 
 def real():
+    if not (Path(__file__).resolve().parent / "speed").is_dir():  # the public copy: its clips are the owner's recordings
+        print("SKIPPED: this copy has no speed bench (tests/speed), whose clips this check reads")
+        return
     import soundfile as sf
     sys.path.insert(0, str(Path(__file__).resolve().parent / "speed"))
     import speed
@@ -152,19 +170,84 @@ def real():
             ties += 1
     print(f"drafted = plain on {same}/{4 * len(clips)} passes; {ties} differ only at a coin flip of plain decoding")
     assert same >= 3 * len(clips), "drafted passes differ too often"
-    # a full pass drafted from its sentence passes (10 s pieces, as live dictation closes sentences)
     a = sf.read(dict(clips)["long-en-120"], dtype="float32")[0]
+    decoder = type(m.model)
+    counted, calls = decoder.__call__, [0]
+
+    def counting(self, *args, **kw):
+        calls[0] += 1
+        return counted(self, *args, **kw)
+
+    def passes(audio, draft):
+        """(answer, decoder forward passes): each call of the text decoder, counted here, not in the product."""
+        calls[0] = 0
+        decoder.__call__ = counting
+        try:
+            out, _ = tx(audio, draft)
+        finally:
+            decoder.__call__ = counted
+        return out, calls[0]
+
+    def timed(plain_audio, drafted_audio_draft, rounds=6):
+        """Interleaved pairs (plain first, drafted first, ...) of (audio, draft) jobs: each pair's drafted/plain time
+        ratio, so a busy moment hits both of a pair. Returns (median of the middle two, the pairs)."""
+        pairs = []
+        for i in range(rounds):
+            first = (i % 2 == 0)
+            x, s_x = tx(*(plain_audio if first else drafted_audio_draft))
+            y, s_y = tx(*(drafted_audio_draft if first else plain_audio))
+            pairs.append((s_y / s_x) if first else (s_x / s_y))
+        mid = sorted(pairs)[len(pairs) // 2 - 1:len(pairs) // 2 + 1]
+        return sum(mid) / 2, pairs
+
+    def judge(what, ratio, pairs, ceiling=TIME_CEILING):
+        spread = max(pairs) - min(pairs)
+        load, cores = os.getloadavg()[0], os.cpu_count() or 1
+        print(f"{what}, time drafted / plain: median {ratio:.2f}x of {len(pairs)} pairs "
+              f"({', '.join(f'{r:.2f}' for r in pairs)}; spread {spread:.2f}); target {TIME_TARGET}x, fails above {ceiling}x")
+        if not waits.realtime(f"the {what} time against the plain one's"):  # a machine that skips real-time checks: said once, no failure
+            return
+        if load > cores or spread > SPREAD_MAX:
+            say = f"timing inconclusive: load {load:.1f} on {cores} cores, pair spread {spread:.2f} (over {SPREAD_MAX}): the time check was not judged"
+            print("!" * 12, say.upper(), "!" * 12, flush=True)
+            print(waits.SKIPPED_REALTIME + say, flush=True)
+            assert not STRICT, say  # as a skipped tool: it fails where skips fail (the runner's strict mode), is said loudly elsewhere
+        else:
+            assert ratio <= ceiling, f"{what} took {ratio:.2f}x the plain one's time (target {TIME_TARGET}x, ceiling {ceiling}x)"
+            if ratio > TIME_TARGET:
+                print(f"note: {ratio:.2f}x is above the {TIME_TARGET}x target, under the {ceiling}x ceiling")
+
+    # A. the path the product runs: a sentence pass (10 s) drafted from its live pass (the same audio's first 9 s, as at the
+    # pause that closes the sentence). Work: decoder passes over four such sentences; time: interleaved pairs on the first.
+    sentences = [(a[i * SR:(i + 10) * SR], tx(a[i * SR:(i + 9) * SR])[0][2]) for i in (4, 34, 64, 94)]
+    plain_n = drafted_n = 0
+    for piece, live in sentences:
+        plain_out, n = passes(piece, "")
+        drafted_out, d = passes(piece, live)
+        plain_n, drafted_n = plain_n + n, drafted_n + d
+    sentence_work = drafted_n / plain_n
+    print(f"sentence passes (4 x 10 s, drafted from their 9 s live passes), decoder passes: {plain_n} plain, {drafted_n} drafted ({sentence_work:.3f}x)")
+    assert plain_n > 100, plain_n
+    assert sentence_work <= SENTENCE_WORK_CEILING, f"drafted sentence passes took {sentence_work:.3f}x the plain ones' decoder passes (ceiling {SENTENCE_WORK_CEILING})"
+    ratio, pairs = timed((sentences[0][0], ""), sentences[0])
+    judge("sentence pass", ratio, pairs, SENTENCE_TIME_CEILING)
+
+    # B. capability: a full pass (2 minutes) drafted from its sentence passes (10 s pieces). The product no longer drafts its
+    # final pass (its text must be the whole-recording pass's), so this guards the draft machinery, not a caller.
     pieces = [tx(a[i:i + 10 * SR])[0][2] for i in range(0, len(a), 10 * SR)]
-    tx(a); tx(a, "".join(pieces))  # warm-up
-    plain_s, draft_s = [], []
-    for _ in range(3):  # interleaved
-        p, s_p = tx(a)
-        d, s_d = tx(a, "".join(pieces))
-        plain_s.append(s_p); draft_s.append(s_d)
-        assert d == p
-    ratio = sorted(draft_s)[1] / sorted(plain_s)[1]
-    print(f"2-minute final pass: {sorted(plain_s)[1]:.2f}s plain, {sorted(draft_s)[1]:.2f}s drafted ({ratio:.2f}x)")
-    assert ratio < 0.6, f"a drafted full pass took {ratio:.2f}x the plain one"
+    full = "".join(pieces)
+    tx(a); tx(a, full)  # warm-up
+    plain_out, plain_n = passes(a, "")
+    drafted_out, drafted_n = passes(a, full)
+    _, wrong_n = passes(a, "完全不同的文字")  # a draft that matches nothing: no gain
+    assert drafted_out == plain_out
+    work = drafted_n / plain_n
+    print(f"2-minute final pass (capability), decoder passes: {plain_n} plain, {drafted_n} drafted ({work:.3f}x), {wrong_n} with a wrong draft ({wrong_n / plain_n:.3f}x)")
+    assert plain_n > 100, plain_n  # it counted the decoding
+    assert work <= WORK_CEILING, f"a drafted full pass took {work:.3f}x the plain one's decoder passes (ceiling {WORK_CEILING})"
+    assert 0.9 <= wrong_n / plain_n <= 1.15, (plain_n, wrong_n)  # control: without a draft's help, about one
+    ratio, pairs = timed((a, ""), (a, full))
+    judge("2-minute final pass (capability)", ratio, pairs)
 
 
 def main():

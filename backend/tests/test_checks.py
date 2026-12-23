@@ -7,6 +7,7 @@ on the real worker), memory and the Chrome bridge (machine state). Each check bu
 
   python3 backend/tests/test_checks.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import json, os, shutil, stat, struct, sys, tempfile, threading
 from pathlib import Path
 import numpy as np

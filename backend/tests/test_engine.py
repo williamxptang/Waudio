@@ -6,9 +6,12 @@
 1. Unit checks: repeat-loop cut, token budget, script conversion (no model).
 With --real (the slow set, run.py --all), also:
 2. Parity: the first N benchmark clips of each set through the engine (auto language) must give
-   the same text as the benchmark run of the same build (ASR/test/simple_0.6B-int8.jsonl).
-3. Loop cap: ascend-mixed-038 with "Chinese" forced looped for 8192 tokens / 83 s in the
-   benchmark; the engine must cut it short.
+   the same text as the benchmark run of the same build (ASR/test/simple_1.7B-int8.jsonl).
+3. Loop cap: the 0.6B build looped on ascend-mixed-038 with "Chinese" forced (更更更… for 8192 tokens,
+   83 s); the 1.7B int8 build looped on none of the 800 benchmark runs, so no clip makes a loop of its own.
+   Instead, through the engine: a run given a looping start (更 ×20, as the earlier answer of a prefix) is
+   stopped by repeat_loop and cut, and a run with a small token budget ends there, marked capped; and the
+   runner on its own stops at its budget and at its stop check.
 4. Quiet speech: the same clips (plus any long recordings in ASR/test/long/*.wav) set to a stated
    speech level over a stated room (QUIET_ROOM_DB): spoken quietly (QUIET_KEPT_DB) they still count
    as speech for the gate (engine/segments.py has_speech, VAD on as in the app); below the floor
@@ -18,6 +21,7 @@ With --real (the slow set, run.py --all), also:
    clips made 12 / 20 dB quieter than recorded (a quieter input may change words without the gate
    dropping anything; a clip recorded quietly falls below the floor).
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import argparse, json, re, sys, tempfile, time
 from pathlib import Path
 
@@ -28,7 +32,8 @@ import soundfile as sf
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from waudio import config
 from waudio.engine import Engine, keyboard_choice, script, segments, vad
-from waudio.engine.models.mlx_audio import Runner
+from waudio.engine import engine as engine_module  # its token_budget, made small for one check
+from waudio.engine.models.mlx_audio import CHECK_EVERY, Runner
 from waudio.engine.safeguards import find_loop, token_budget
 
 ASR_TEST = Path("~/Documents/Speech/ASR/test").expanduser()
@@ -37,8 +42,8 @@ QUIETER_DB = (12, 20)       # reported: this much quieter than recorded
 QUIET_ROOM_DB = -70         # room noise under the quiet speech (dBFS RMS): a quiet room on a Mac's mic
 QUIET_KEPT_DB = (-40, -45)  # speech this quiet (dBFS RMS of its voiced frames) is speech
 TOO_QUIET_DB = -60          # and this quiet is not (below segments.SPEECH_FLOOR_DB)
-REFERENCE = ASR_TEST / "simple_0.6B-int8.jsonl"
-MODEL = ASR_TEST.parent / "Qwen3-ASR-0.6B" / "Qwen3-ASR-0.6B-mlx-int8"  # the build REFERENCE was made with
+REFERENCE = ASR_TEST / "simple_1.7B-int8.jsonl"
+MODEL = ASR_TEST.parent / "Qwen3-ASR-1.7B" / "Qwen3-ASR-1.7B-mlx-int8"  # the build REFERENCE was made with
 
 
 def unit_checks():
@@ -157,6 +162,36 @@ def _quiet_speech(engine, clips):
     assert not heard, "the gate keeps speech below its floor: " + ", ".join(heard)
 
 
+def loop_cap(engine, clips, ref):
+    """What ends a loop, on the real model: through the engine (its token budget, repeat_loop and the cut), then the
+    runner in this process (a test's own budget and stop check; a test stop check can't cross to the worker)."""
+    c = max(clips, key=lambda c: len(ref[c["id"]]["text"]))
+    audio, full = read16k(c["wav"]), ref[c["id"]]["text"]
+    start = "更" * 20
+    looped = engine.transcribe(audio, language="English", prefix="language English<asr_text>" + start)
+    assert looped.cut and not looped.capped and looped.text == "更", ("loop not cut", looped)
+    written = looped.raw.split(start, 1)[-1]  # what the model wrote after the looping start
+    assert len(written) <= 2 * CHECK_EVERY, ("repeat_loop didn't stop the model: it wrote on", written)  # a token is 1-2 chars here
+    budget_of = engine_module.token_budget
+    engine_module.token_budget = lambda audio_s: 12
+    try:
+        small = engine.transcribe(audio, language="English")
+    finally:
+        engine_module.token_budget = budget_of
+    assert small.capped and not small.cut and 0 < len(small.text) < len(full) / 2, ("ran past the engine's budget", small, full)
+    engine.unload()
+    runner = Runner(str(MODEL))
+    try:
+        _, budget, _, capped = runner.transcribe(audio, None, 12, "", lambda so_far: False)
+        assert capped and 0 < len(budget) < len(full) / 2, ("ran past its token budget", budget, full)
+        _, stopped, _, capped = runner.transcribe(audio, None, 4096, "", lambda so_far: len(so_far) >= 10)
+        assert not capped and len(stopped) < len(full) / 2, ("ran past its stop check", stopped, full)
+    finally:
+        runner.close()
+    print(f"loop cap: a looping start stopped after {len(written)} more chars and cut; {c['id']} ({len(full)} chars) stops at the engine's budget "
+          f"({len(small.text)} chars), at the runner's ({len(budget)}) and at its stop check ({len(stopped)})")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--n", type=int, default=25)
@@ -201,11 +236,6 @@ def main():
         print(f"parity: {same} same, {diff} different; {secs:.1f}s for {audio_s:.0f}s of audio "
               f"({secs / max(1, same + diff):.2f}s per clip)")
 
-        loop = next(c for c in clips if c["id"] == "ascend-mixed-038")
-        r = engine.transcribe(read16k(loop["wav"]), language="Chinese")
-        print(f"loop cap: {r.secs}s, cut={r.cut}, text: {r.text}")
-        assert r.cut and r.secs < 10, "loop was not cut"
-
         # the language tag alone is a hint, strict is not: mixed speech comes out with no Chinese
         said = max((c for c in clips if c["id"].startswith("ascend-mixed")), key=lambda c: len(ref[c["id"]]["text"]))
         hint = engine.transcribe(read16k(said["wav"]), language="English")
@@ -218,7 +248,10 @@ def main():
         if not long_ones:
             print(f"quiet speech: no long recording in {LONG} (2–3 min, 16 kHz wav) — short clips only")
         quiet_speech(engine, quiet)
-    engine.unload()
+        try:
+            loop_cap(engine, clips, ref)
+        finally:
+            engine.unload()  # again if loop_cap failed before it unloaded (unload of an unloaded engine does nothing)
     sys.exit(1 if diff else 0)
 
 

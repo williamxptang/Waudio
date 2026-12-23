@@ -5,6 +5,7 @@ and a tag says what its commit says. Every commit adds 0.0.1, a `# <version> = �
 
   python3 backend/tests/test_version.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import re, subprocess, sys
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
@@ -31,13 +32,30 @@ def git(*args):
     return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, text=True, check=True).stdout
 
 
-def version_at(rev):
-    """What the commit `rev` says its version is: VERSION's first line, or (before VERSION existed)
-    the VERSION = "…" line of backend/waudio/__init__.py."""
-    try:
-        return parse(git("show", f"{rev}:VERSION"))[0]
-    except subprocess.CalledProcessError:
-        return re.search(r'^VERSION = "(.*)"', git("show", f"{rev}:backend/waudio/__init__.py"), re.M).group(1)
+def files_at(specs):
+    """{"rev:path": its text, or None when that commit has no such file}, read in one git call (a tag per commit:
+    one call each would grow with every version)."""
+    out = subprocess.run(["git", "cat-file", "--batch"], cwd=ROOT, input="".join(f"{x}\n" for x in specs).encode(),
+                         capture_output=True, check=True).stdout
+    got, i = {}, 0
+    for spec in specs:
+        end = out.index(b"\n", i)
+        head = out[i:end].decode()
+        if head.endswith(" missing"):
+            got[spec], i = None, end + 1
+            continue
+        size = int(head.split()[2])
+        got[spec], i = out[end + 1:end + 1 + size].decode("utf-8", "replace"), end + 1 + size + 1
+    return got
+
+
+def versions_at(revs):
+    """{rev: what that commit says its version is}: VERSION's first line, or (before VERSION existed) the
+    VERSION = "…" line of backend/waudio/__init__.py."""
+    files = files_at([f"{r}:VERSION" for r in revs])
+    old = files_at([f"{r}:backend/waudio/__init__.py" for r in revs if files[f"{r}:VERSION"] is None])
+    return {r: parse(files[f"{r}:VERSION"])[0] if files[f"{r}:VERSION"] is not None else
+            re.search(r'^VERSION = "(.*)"', old[f"{r}:backend/waudio/__init__.py"], re.M).group(1) for r in revs}
 
 
 def the_live_version_heads_the_changelog(text):
@@ -83,12 +101,20 @@ def the_checks_catch_a_broken_version():
 
 def this_repo_follows_it():
     text = (ROOT / "VERSION").read_text()
-    tags = [(t, version_at(t)) for t in git("tag", "--merged", "HEAD", "--list", "v*").split()]
+    names = git("tag", "--merged", "HEAD", "--list", "v*").split()
+    at = versions_at(names)
+    tags = [(t, at[t]) for t in names]
     checks(text, tags)
     assert waudio.VERSION == waudio.__version__ == parse(text)[0]       # what the app reports
     assert tags and all(t == f"v{v}" for t, v in tags), f"a tag says another version than its commit: {tags}"
 
 
 the_checks_catch_a_broken_version()
-this_repo_follows_it()
+if (ROOT / ".git").exists():  # (a folder in a clone, a file in a worktree)
+    this_repo_follows_it()
+else:  # a downloaded copy has no history to check, only its own VERSION; a clone always has one, CI's too
+    print("no git history here (a downloaded copy): the tags aren't checked, VERSION itself is")
+    text = (ROOT / "VERSION").read_text()
+    the_live_version_heads_the_changelog(text)
+    assert waudio.VERSION == waudio.__version__ == parse(text)[0]
 print("version checks: ok")

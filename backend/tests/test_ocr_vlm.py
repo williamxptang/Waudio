@@ -9,6 +9,7 @@ its time stops. With --real, GLM-OCR 4-bit reads test pages as the OCR research 
 
   python3 backend/tests/test_ocr_vlm.py [--real]
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import sys, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

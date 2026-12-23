@@ -31,7 +31,7 @@ import numpy as np
 from .. import NAME, VERSION, config
 from ..engine import ocr, pagetext, script, sentences
 from ..engine.ocr import blocks, page as reading
-from ..engine.safeguards import token_budget
+from ..engine.safeguards import never, token_budget
 from . import score
 
 STAGES = ("ocr", "clean", "tts", "asr")
@@ -274,7 +274,7 @@ def stage_asr(run, pages, a, opener):
             try:
                 for part in spoken["parts"]:
                     piece = resample_poly(audio[part["start"]:part["end"]], ASR_RATE, rate).astype(np.float32)
-                    text = ear.transcribe(piece, None, token_budget(len(piece) / ASR_RATE), "", lambda so_far: False)[1]
+                    text = ear.transcribe(piece, None, token_budget(len(piece) / ASR_RATE), "", never)[1]
                     heard.append(text.strip())
                     peak = max(filter(None, [peak, rss_gb(ear.worker.pid)]), default=None)
             except Exception as e:

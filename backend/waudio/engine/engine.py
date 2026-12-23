@@ -3,23 +3,17 @@
 The runner runs in a model worker process (models.load), so unload gives back all it took. Not
 thread-safe: load, transcribe and unload run on the app's one worker thread.
 """
-import time
+import threading, time
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from . import models, script, textfix
-from .safeguards import find_loop, token_budget
+from .asr_text import KEYBOARD_LANGUAGES, usable_prefix  # noqa: F401  (KEYBOARD_LANGUAGES: this module's name for it)
+from .safeguards import find_loop, repeat_loop, token_budget
 
 SAMPLE_RATE = 16000
-KEYBOARD_LANGUAGES = {  # the language codes of keyboards, as the speech model names them
-    "ar": "Arabic", "cs": "Czech", "da": "Danish", "de": "German", "el": "Greek", "en": "English",
-    "es": "Spanish", "fa": "Persian", "fi": "Finnish", "fil": "Filipino", "fr": "French", "hi": "Hindi",
-    "hu": "Hungarian", "id": "Indonesian", "it": "Italian", "ja": "Japanese", "ko": "Korean",
-    "mk": "Macedonian", "ms": "Malay", "nl": "Dutch", "pl": "Polish", "pt": "Portuguese",
-    "ro": "Romanian", "ru": "Russian", "sv": "Swedish", "th": "Thai", "tr": "Turkish",
-    "vi": "Vietnamese", "yue": "Cantonese", "zh": "Chinese"}
 
 
 def keyboard_choice(code, cfg):
@@ -40,6 +34,10 @@ def keyboard_choice(code, cfg):
     return name if name in ((models.describe(Path(cfg["model"]).expanduser()) or {}).get("languages") or []) else None
 
 
+class Cancelled(Exception):
+    """A dictation pass stopped by its should_cancel (Esc): nothing of it is wanted any more."""
+
+
 @dataclass
 class Result:
     text: str
@@ -57,6 +55,8 @@ class Engine:
         self.text_cfg = text_cfg if text_cfg is not None else {}  # [text]: commands, numbers, replace
         self.runner = None
         self.loaded_model = None
+        self.via = None  # the hub's RoutedRunner when [hub] asr isn't just ["mac"] (hub/app.py); None: this Mac's own
+        self.load_lock = threading.RLock()  # the app's dictation and the hub's calls may both ask for the model
 
     @property
     def loaded(self):
@@ -65,13 +65,18 @@ class Engine:
     def load(self):
         """Load the configured model; reload if the config now names a different one, or if its
         worker has gone (crashed, or killed by the system)."""
-        if self.runner and (self.loaded_model != self.cfg["model"] or not self.loaded):
-            self.unload()
-        if not self.runner:
-            self.runner = models.load(self.cfg["backend"], self.cfg["model"])
-            self.loaded_model = self.cfg["model"]
+        with self.load_lock:
+            if self.runner and (self.loaded_model != self.cfg["model"] or not self.loaded):
+                self._unload()
+            if not self.runner:
+                self.runner = models.load(self.cfg["backend"], self.cfg["model"])
+                self.loaded_model = self.cfg["model"]
 
     def unload(self):
+        with self.load_lock:
+            self._unload()
+
+    def _unload(self):
         if self.runner:
             self.runner.close()
             self.runner = None
@@ -86,7 +91,8 @@ class Engine:
         fn = getattr(self.runner, "rollback", None)
         return fn(raw, tokens) if fn and raw else ""
 
-    def transcribe(self, audio, language=None, script_name=None, prefix="", strict=False, draft=""):
+    def transcribe(self, audio, language=None, script_name=None, prefix="", strict=False, draft="", here=False,
+                   context=None, on_partial=None, should_cancel=None):
         """audio: float32 mono at 16 kHz. language: force one (None = follow the settings):
           one ranked language   -> always that language
           two ranked languages  -> auto-detect; anything else is redone in the first
@@ -94,32 +100,49 @@ class Engine:
         prefix: earlier raw output (Result.raw, cut by rollback()) to continue from.
         strict: with a language, nothing else may come out (a forced language alone is a hint).
         draft: what this audio was already heard as (earlier passes' raw answers): checked many tokens at
-        a time, so a pass that mostly agrees is much faster; the answer is the same (the runner's)."""
+        a time, so a pass that mostly agrees is much faster; the answer is the same (the runner's).
+        here: on this Mac's own model even when the hub routes dictation elsewhere (the hub's own "mac" backend).
+        context: the hotwords for this call (None: Settings → Dictate's). on_partial(text so far): as it is written.
+        should_cancel(): once true, a runner far away (the model worker over a link, the model server through the hub) is told
+        to stop at once and Cancelled is raised; this Mac's own model just finishes its pass."""
         ranked = self.ranked_languages()
         if language is None and len(ranked) == 1:
             language = ranked[0]
         elif language is None and not ranked:
             language = self.cfg.get("language", "auto")
-        r = self._run(audio, None if language in (None, "auto") else language, script_name, prefix, strict, draft)
+        how = {"here": here, "context": context, "on_partial": on_partial, "should_cancel": should_cancel}
+        r = self._run(audio, None if language in (None, "auto") else language, script_name, prefix, strict, draft, **how)
         if language is None and ranked and r.text and r.language not in ranked:
-            r = self._run(audio, ranked[0], script_name, draft=draft)
+            r = self._run(audio, ranked[0], script_name, draft=draft, **how)
         return r
 
-    def _run(self, audio, language, script_name, prefix="", strict=False, draft=""):
-        self.load()
-        tagged = prefix.startswith("language ") and "<asr_text>" in prefix
-        if language is not None and tagged:
-            prefix = prefix.split("<asr_text>", 1)[1]  # the prompt already carries the language tag
-        elif language is None and prefix and not tagged:
-            prefix = ""  # auto-detect: the answer must start with the model's own tag
+    def _run(self, audio, language, script_name, prefix="", strict=False, draft="", here=False, context=None,
+             on_partial=None, should_cancel=None):
+        if self.via is not None and not here:
+            runner = self.via  # the hub's route (its "mac" loads this Mac's model only when it is used)
+        else:
+            with self.load_lock:  # loaded, and its runner taken, with no unload between
+                self.load()
+                runner = self.runner
+        prefix = usable_prefix(prefix, language)  # the prompt's tag, or the model's own (asr_text: shared with the server)
         t = time.time()
         audio = np.asarray(audio, dtype=np.float32)
         audio_s = len(audio) / SAMPLE_RATE
-        context = ", ".join(self.cfg.get("hotwords") or [])
-        lang, text, raw, *capped = self.runner.transcribe(
-            audio, language, token_budget(audio_s), context,
-            lambda so_far: find_loop(so_far) is not None, prefix=prefix, strict=strict,
-            **({"draft": draft} if draft else {}))  # a runner without drafts keeps working
+        context = context if context is not None else ", ".join(self.cfg.get("hotwords") or [])
+        far = should_cancel is not None and getattr(runner, "cancellable", False)
+        try:
+            lang, text, raw, *capped = runner.transcribe(
+                audio, language, token_budget(audio_s), context,
+                repeat_loop, prefix=prefix, strict=strict,
+                **({"draft": draft} if draft else {}),  # a runner without drafts keeps working
+                **({"on_partial": on_partial} if on_partial else {}),
+                **({"should_cancel": should_cancel} if far else {}))  # only a runner that can stop takes it
+        except Exception:
+            if should_cancel is not None and should_cancel():
+                raise Cancelled() from None
+            raise
+        if should_cancel is not None and should_cancel():
+            raise Cancelled()
         keep = find_loop(text)
         if keep is not None:
             text = text[:keep]

@@ -7,6 +7,7 @@ With --real, also speaks two sentences with the real voice model, and with the p
 
   python3 backend/tests/test_read.py [--real]
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import json, shutil, sys, tempfile, threading, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -30,6 +31,11 @@ assert S("Hello there. How are you? I am fine!  Thanks.") == ["Hello there.", "H
 assert S("你好。今天天气很好！我们去公园吧？好的。") == ["你好。", "今天天气很好！", "我们去公园吧？", "好的。"]
 assert S("Mixed 中文 text. 然后是中文句子。And back to English.") == ["Mixed 中文 text.", "然后是中文句子。", "And back to English."]
 assert S('He said "stop." Then he left.') == ['He said "stop."', "Then he left."]
+# a citation after a Chinese or Japanese sentence end stays with that sentence (alone it would be read as a piece of
+# its own); English splits as it always did
+assert S("该理论已被证实。[12][13]其他研究也一样。") == ["该理论已被证实。[12][13]", "其他研究也一样。"]
+assert S("研究表明……[1]效果很好。") == ["研究表明……[1]", "效果很好。"]
+assert S("It was proven. [12] More work followed.") == ["It was proven.", "[12] More work followed."]
 assert S("Mr. Smith went to Washington. He arrived at 3.30 p.m. on Monday.") == \
     ["Mr. Smith went to Washington.", "He arrived at 3.30 p.m. on Monday."]
 assert S("J. R. R. Tolkien wrote books. Version 2.5 is out.") == ["J. R. R. Tolkien wrote books.", "Version 2.5 is out."]
@@ -90,11 +96,11 @@ assert tts.voice_labels(vd) == {"calm": "British English, woman"} and tts.voice_
 (vd / "voices.json").unlink(); assert tts.voice_labels(vd) == {}
 # the list follows voices.json's order; a voice it doesn't name comes after, by name; a name with no voice is left out
 od = Path(tempfile.mkdtemp())
-for n in ("[F][Human][Rose]", "[M][Orc][Grok]", "mine-20261103-101500", "[F][Merfolk][Wenna]"):
+for n in ("[F][Human][Rose]", "[M][Robot][Bolt]", "mine-20261103-101500", "[F][Android][Marina]"):
     (od / f"{n}.wav").write_bytes(b"RIFF"); (od / f"{n}.txt").write_text("words")
 assert tts.voice_order(od) == sorted(tts.voices(od))                              # no voices.json: by name
-(od / "voices.json").write_text('{"[F][Merfolk][Wenna]": "W", "gone": "G", "[M][Orc][Grok]": "O", "[F][Human][Rose]": "R"}')
-assert tts.voice_order(od) == ["[F][Merfolk][Wenna]", "[M][Orc][Grok]", "[F][Human][Rose]", "mine-20261103-101500"]
+(od / "voices.json").write_text('{"[F][Android][Marina]": "W", "gone": "G", "[M][Robot][Bolt]": "O", "[F][Human][Rose]": "R"}')
+assert tts.voice_order(od) == ["[F][Android][Marina]", "[M][Robot][Bolt]", "[F][Human][Rose]", "mine-20261103-101500"]
 # a mix of recordings (<name>.blend.json): listed, weights add up to 1, wins over <name>.wav, broken ones skipped
 import soundfile as sf
 (vd / "src").mkdir(); sf.write(vd / "src" / "a.wav", np.zeros(2400, np.float32), 24000); sf.write(vd / "src" / "b.wav", np.zeros(4800, np.float32), 24000)
@@ -111,7 +117,7 @@ class FakeTTS:  # generate() asks for the speaker fingerprint, as Qwen3-TTS does
     sample_rate = 24000
     def __init__(self): self.used = []
     def extract_speaker_embedding(self, audio, sr=24000): return float(audio.shape[0])
-    def generate(self, text, ref_audio, ref_text, lang_code):
+    def generate(self, text, ref_audio, ref_text, lang_code, max_tokens=None, **kw):
         self.used.append((ref_text, self.extract_speaker_embedding(np.zeros(10))))
         yield type("R", (), {"audio": np.ones(2400, np.float32) * 0.1})()
 eng = tts.TtsEngine({"model": "fake", "voices_dir": str(vd), "voice": "calm", "speed": 1.0})
@@ -133,7 +139,7 @@ for f in ("calm.blend.json", "bad.blend.json", "neg.blend.json", "junk.blend.jso
 import mlx.core as mx
 class DrawsTTS:  # draws from the global random generator, as Qwen3-TTS samples
     sample_rate = 24000
-    def generate(self, text, ref_audio, ref_text, lang_code):
+    def generate(self, text, ref_audio, ref_text, lang_code, max_tokens=None, **kw):
         yield type("R", (), {"audio": np.array(mx.random.uniform(shape=(2400,)), np.float32)})()
 def draws_engine(**cfg):
     e = tts.TtsEngine({"model": "fake", "voices_dir": str(vd), "voice": "take", "speed": 1.0, **cfg})
@@ -149,12 +155,133 @@ assert len(one) and not np.array_equal(one, two)
 # a part's own speed stretches it on top of the reading speed, on a model that makes it whole (not Breeze)
 class SecondTTS:  # a second of speech per piece
     sample_rate = 24000
-    def generate(self, text, ref_audio, ref_text, lang_code):
+    def generate(self, text, ref_audio, ref_text, lang_code, max_tokens=None, **kw):
         yield type("R", (), {"audio": (np.sin(np.arange(24000) / 7) * 0.2).astype(np.float32)})()
 for reading_speed in (1.0, 1.25):
     e = draws_engine(speed=reading_speed); e.model = SecondTTS()
     whole, faster = len(e.speak("One.")), len(e.speak("One.", speed=2.0))
     assert abs(faster - whole / 2) < 0.05 * whole, (reading_speed, whole, faster)
+# a read that never draws its stop token (Qwen3-TTS at its usual temperature, on some lines) runs to the
+# ceiling; it is read again calmer, and the calm one is what comes back
+def result(n, ceiling):  # a result as mlx-audio's: its audio, and the tokens drawn before the stop token (the ceiling: never drawn)
+    return type("R", (), {"audio": (np.sin(np.arange(n) / 7) * 0.2).astype(np.float32), "token_count": min(n // 1920, ceiling)})()
+class StallTTS:  # a second of speech when calm, noise to the ceiling at the usual temperature
+    sample_rate = 24000
+    def __init__(self): self.calls = []
+    def generate(self, text, ref_audio, ref_text, lang_code, max_tokens=None, temperature=0.9, **kw):
+        self.calls.append((max_tokens, temperature))
+        n = 24000 if temperature <= 0.5 else int(max_tokens * 1920)  # 12.5 frames a second at 24 kHz
+        yield result(n, max_tokens)
+e = draws_engine(); e.model = StallTTS()
+got = e.speak("今天是2026年11月14日，气温是18.5度。")
+want = 40 + 4 * len("今天是2026年11月14日，气温是18.5度。")
+assert e.model.calls == [(want, 0.9), (want, 0.5)], e.model.calls
+class Asks(StallTTS):  # a model whose own default is none of the engine's: the first read must pass the owner's temperature
+    def generate(self, text, ref_audio, ref_text, lang_code, max_tokens=None, temperature="default", **kw):
+        self.calls.append((max_tokens, temperature))
+        yield result(24000, max_tokens)
+e = draws_engine(); e.model = Asks(); e.sampling = {"temperature": 0.77}
+e.speak("今天是2026年11月14日，气温是18.5度。"); assert e.model.calls == [(want, 0.77)], e.model.calls
+e = draws_engine(); e.model = Asks(); e.speak("Hi."); assert e.model.calls == [(tts.stall_frames("Hi."), "default")], e.model.calls  # none given: the model's own
+assert 0.9 < len(got) / 24000 < 1.1, len(got)  # the calm read, not 11 s of run-on
+e.model = StallTTS(); e.sampling = {"temperature": 0.3}
+e.speak("今天是2026年11月14日，气温是18.5度。")
+assert [c[1] for c in e.model.calls] == [0.3], e.model.calls  # the owner's own calm temperature already ends it
+e.model = SecondTTS(); e.speak("One."); e.sampling = {}  # a read that ends by itself is made once
+# the calmer read has the next seed (the same text still reads the same each time); a pass that sets no seed sets none
+class SeedLog:  # the runner, noting each seed set
+    def __init__(self): self.seeds = []
+    def seed(self, n): self.seeds.append(n)
+e = draws_engine(); e.model, e.runner = StallTTS(), SeedLog()
+e.speak("今天是2026年11月14日，气温是18.5度。")
+assert e.runner.seeds == [tts.READ_SEED, tts.READ_SEED + 1], e.runner.seeds
+e = draws_engine(same_take=False); e.model, e.runner = StallTTS(), SeedLog()
+e.speak("今天是2026年11月14日，气温是18.5度。")
+assert e.runner.seeds == [] and len(e.model.calls) == 2, (e.runner.seeds, e.model.calls)
+# a calm read that runs on too: the cut read is kept (not silence), and the log says the line was cut
+class NeverEnds(StallTTS):  # noise to the ceiling at any temperature
+    def generate(self, text, ref_audio, ref_text, lang_code, max_tokens=None, temperature=0.9, **kw):
+        self.calls.append((max_tokens, temperature))
+        yield result(int(max_tokens * 1920), max_tokens)
+import logging
+class Seen(logging.Handler):
+    def __init__(self): super().__init__(); self.rows = []
+    def emit(self, record): self.rows.append((record.levelname, record.getMessage()))
+seen, wlog = Seen(), logging.getLogger("waudio"); wlog.addHandler(seen)
+e = draws_engine(); e.model = NeverEnds()
+cut = e.speak("今天是2026年11月14日，气温是18.5度。")
+wlog.removeHandler(seen)
+assert len(e.model.calls) == 1 + tts.STALL_RETRIES and len(cut) > 24000 * 3, (e.model.calls, len(cut))
+assert [c[1] for c in e.model.calls] == [0.9] + [0.5] * tts.STALL_RETRIES, e.model.calls
+assert [r for r in seen.rows if r[0] == "ERROR" and "cut" in r[1]], seen.rows
+# one that ends on the third try is made three times, each with its own seed
+class EndsThird(StallTTS):
+    def generate(self, text, ref_audio, ref_text, lang_code, max_tokens=None, temperature=0.9, **kw):
+        self.calls.append((max_tokens, temperature))
+        n = 24000 if len(self.calls) == 3 else int(max_tokens * 1920)
+        yield result(n, max_tokens)
+e = draws_engine(); e.model, e.runner = EndsThird(), SeedLog()
+got = e.speak("今天是2026年11月14日，气温是18.5度。")
+assert e.runner.seeds == [tts.READ_SEED + i for i in range(3)] and 0.9 < len(got) / 24000 < 1.1, (e.runner.seeds, len(got))
+# the limit counts per character class: a digit run by the context it sits in, a spelled-out acronym, a symbol said as a word
+assert tts.stall_frames("It was 2026.") > 40 + 4 * len("It was 2026.") + 4 * 4  # four digits, each about three characters long
+assert tts.stall_frames("今天是2026年") == 40 + 4 * len("今天是2026年")
+assert tts.stall_frames("x" * 1000) == 2048 and tts.stall_frames("") == 40
+assert tts.stall_frames("1" * 100) > 2 * tts.stall_frames("今" * 100) - 40
+mixed = "见 ref 2026 and 884 201 by 15 June, then 今天是2026年"  # CJK on the line does not make the English digits CJK
+assert tts.stall_frames(mixed) == 40 + 4 * (len(mixed) + (4 + 3 + 3 + 2) * 2), tts.stall_frames(mixed)  # 2026 884 201 15; not the CJK-context 2026
+assert tts.stall_frames("见 USB") == 40 + 4 * (len("见 USB") + 3 * 1) and tts.stall_frames("A B C") == 40 + 4 * (5 + 3)  # spelled letters
+assert tts.stall_frames("Hello World.") == 40 + 4 * len("Hello World.")  # capitals alone are words
+assert tts.stall_frames("up 5% & 20°") == 40 + 4 * (len("up 5% & 20°") + 3 * 3 + 3 * 2)  # % & ° say words; 5 and 20 are Latin digits
+assert tts.stall_frames("见" + "9" * 10) == 40 + 4 * 11 and tts.stall_frames("9" * 10 + "见") == 40 + 4 * 11  # beside CJK: one each
+# the stall is told from its cause: the stop token never drawn (token_count at the ceiling), not from how long the audio is
+class Trims(StallTTS):  # a run-on whose audio came back shorter than the ceiling (a decoder that trims), then a read that ends
+    def generate(self, text, ref_audio, ref_text, lang_code, max_tokens=None, temperature=0.9, **kw):
+        self.calls.append((max_tokens, temperature))
+        r = result(24000, max_tokens)
+        if len(self.calls) == 1: r.token_count = max_tokens
+        yield r
+e = draws_engine(); e.model = Trims(); e.speak("今天是2026年11月14日。")
+assert len(e.model.calls) == 2, e.model.calls
+class Long(StallTTS):  # a slow, long read that ends by itself with its audio past the ceiling's length: no run-on
+    def generate(self, text, ref_audio, ref_text, lang_code, max_tokens=None, temperature=0.9, **kw):
+        self.calls.append((max_tokens, temperature))
+        r = result(int(max_tokens * 1920 * 1.1), max_tokens); r.token_count = max_tokens - 3
+        yield r
+e = draws_engine(); e.model = Long(); e.speak("今天是2026年11月14日。"); assert len(e.model.calls) == 1, e.model.calls
+class Segments(StallTTS):  # mlx-audio splits on newlines: the second segment ran on, the first ended
+    def generate(self, text, ref_audio, ref_text, lang_code, max_tokens=None, temperature=0.9, **kw):
+        self.calls.append((max_tokens, temperature))
+        yield result(24000, max_tokens)
+        yield result(24000, max_tokens) if len(self.calls) > 1 else result(int(max_tokens * 1920), max_tokens)
+e = draws_engine(); e.model = Segments(); e.speak("One.\nTwo."); assert len(e.model.calls) == 2, e.model.calls
+class NoCount(StallTTS):  # a model whose results carry no token_count: the audio's length is the proxy
+    def generate(self, text, ref_audio, ref_text, lang_code, max_tokens=None, temperature=0.9, **kw):
+        self.calls.append((max_tokens, temperature))
+        n = 24000 if temperature <= 0.5 else int(max_tokens * 1920)
+        yield type("R", (), {"audio": np.zeros(n, np.float32)})()
+e = draws_engine(); e.model = NoCount(); e.speak("今天是2026年11月14日。"); assert len(e.model.calls) == 2, e.model.calls
+# an owner's temperature of 0 is greedy: the seed changes nothing, so a run-on is not read again (the log says so once)
+seen = Seen(); wlog.addHandler(seen)
+e = draws_engine(); e.model = NeverEnds(); e.sampling = {"temperature": 0}
+cut = e.speak("今天是2026年11月14日，气温是18.5度。")
+wlog.removeHandler(seen)
+assert len(e.model.calls) == 1 and len(cut) > 24000 * 3, e.model.calls
+assert len([r for r in seen.rows if r[0] == "ERROR" and "greedy" in r[1]]) == 1 and not [r for r in seen.rows if r[0] == "WARNING"], seen.rows
+# the retries have a time budget: spent, the cut read is kept (and the log says so)
+was = tts.STALL_BUDGET; tts.STALL_BUDGET = (4, 0, 10)
+seen = Seen(); wlog.addHandler(seen)
+e = draws_engine(); e.model = NeverEnds(); cut = e.speak("今天是2026年11月14日，气温是18.5度。")
+wlog.removeHandler(seen); tts.STALL_BUDGET = was
+assert len(e.model.calls) == 1 and len(cut) > 24000 * 3 and [r for r in seen.rows if r[0] == "ERROR" and "did not end" in r[1]], (e.model.calls, seen.rows)
+# Stop between the reads, or in the middle of a retry, gives nothing (not the cut read)
+class Counter:
+    def __init__(self, at): self.n, self.at = 0, at
+    def __call__(self): self.n += 1; return self.n >= self.at
+for at, calls in ((2, 1), (3, 2)):  # Stop seen before the retry starts; seen after the retry's first piece
+    e = draws_engine(); e.model = NeverEnds()
+    got = e.speak("今天是2026年11月14日，气温是18.5度。", should_stop=Counter(at))
+    assert len(got) == 0 and len(e.model.calls) == calls, (at, len(got), e.model.calls)
 for f in ("take.wav", "take.txt"): (vd / f).unlink()
 
 # ---------- persona: a persona model takes the voice's fingerprint + how it speaks ----------
@@ -191,13 +318,14 @@ assert tts.persona_presets(vd) == [("Narrator", "Calm.", 1.0), ("Narrator slow",
 class FakePersona:  # CustomVoice-shaped: a built-in speaker name, an instruction; the fingerprint via ref_audio
     sample_rate = 24000
     config = type("C", (), {"talker_config": type("T", (), {"spk_is_dialect": {"eric": "sichuan_dialect"}})()})()
-    def __init__(self): self.used = []
+    def __init__(self): self.used = []; self.max_tokens = []
     def get_supported_speakers(self): return ["eric", "serena", "ryan"]
     def extract_speaker_embedding(self, audio, sr=24000): return float(audio.shape[0])
     def _prepare_generation_inputs(self, text, language="auto", speaker=None, ref_audio=None, ref_text=None, instruct=None):
         return self.extract_speaker_embedding(ref_audio) if ref_audio is not None else speaker
-    def generate(self, text, voice, instruct, lang_code):
+    def generate(self, text, voice, instruct, lang_code, max_tokens=None, **kw):
         self.used.append((self._prepare_generation_inputs(text=text, speaker=voice, instruct=instruct), voice, instruct, lang_code))
+        self.max_tokens.append(max_tokens)
         yield type("R", (), {"audio": np.ones(2400, np.float32) * 0.1})()
 assert persona.placeholder_speaker(FakePersona()) == "serena"  # never a dialect speaker (it would switch the language)
 eng = tts.TtsEngine({"model": "fake", "voices_dir": str(vd), "voice": "calm", "speed": 1.0, "language": "english"})
@@ -343,6 +471,16 @@ assert eng.model.used[-1] == ("serena", "serena", "Very happy.", "english"), eng
 sf.write(vd / "solo.wav", np.zeros(7200, np.float32), 24000); (vd / "solo.txt").write_text("its words")
 eng.speak("Hi.", voice="solo"); assert eng.model.used[-1][:3] == (7200.0, "serena", None)  # a copied voice
 assert eng.layers.used == ["builtin", "copied"], eng.layers.used
+# both persona-model paths (the built-in voice, a copied one) pass the stall ceiling and read a run-on again
+assert eng.model.max_tokens[-2:] == [tts.stall_frames("Hello."), tts.stall_frames("Hi.")], eng.model.max_tokens
+class PersonaStall(FakePersona):  # the first read of each runs to the ceiling, the second ends
+    def generate(self, text, voice, instruct, lang_code, max_tokens=None, temperature=0.9, **kw):
+        self.max_tokens.append((max_tokens, temperature))
+        yield result(int(max_tokens * 1920) if len(self.max_tokens) % 2 else 24000, max_tokens)
+for who in ("builtin:serena", "solo"):
+    eng.model = PersonaStall(); eng.speak("Hello.", voice=who)
+    want = tts.stall_frames("Hello."); assert eng.model.max_tokens == [(want, 0.9), (want, 0.5)], (who, eng.model.max_tokens)
+eng.model = FakePersona()
 eng.layers = None  # a model without CustomVoice's parts can't speak a built-in voice
 try: eng.speak("Hello."); raise AssertionError("spoke without the layers")
 except tts.VoiceMissing: pass
@@ -423,6 +561,13 @@ assert r.read("It was a $1bn firm.")
 wait_until(lambda: not r.active, what="the reading to end")
 assert FakeEngine.spoken == ["It was a 1 billion dollars firm."], FakeEngine.spoken
 assert [d for s, d in huds if s == "reading" and d] == ["It was a $1bn firm."], huds
+
+# brackets in Chinese go to the voice model as pauses; the pill shows them as written
+FakeEngine.spoken.clear(); huds.clear()
+assert r.read("人工智能（AI）的发展[1]。")
+wait_until(lambda: not r.active, what="the reading to end")
+assert FakeEngine.spoken == ["人工智能，AI，的发展。"], FakeEngine.spoken
+assert [d for s, d in huds if s == "reading" and d] == ["人工智能（AI）的发展[1]。"], huds
 
 # stop mid-way: sound stops within a block, nothing more is made or played
 FakeEngine.spoken.clear(); FakeStream.log.clear(); huds.clear()
@@ -763,7 +908,7 @@ if "--real" in sys.argv:
         e.cfg["same_take"] = True
         assert not np.array_equal(once, again), "same_take off repeats the take"
     same_take_holds(real)
-    pm = Path("~/Documents/Speech/TTS/Qwen3-TTS-12Hz-0.6B-CustomVoice/Qwen3-TTS-12Hz-0.6B-Persona-mlx-int4").expanduser()
+    pm = Path("~/Documents/Speech/TTS/Qwen3-TTS-12Hz-0.6B-CustomVoice/Qwen3-TTS-12Hz-0.6B-Persona-mlx-int8").expanduser()
     if persona.is_persona_model(pm):  # the persona model, if it has been built: Rose + her persona
         import mlx.core as mx
         real.unload()
@@ -783,5 +928,7 @@ if "--real" in sys.argv:
             mx.random.seed(11); again = pe.speak("Close your eyes for a moment, and just breathe.")
             assert len(serena) > pe.sample_rate and pe.layers.now == "copied" and np.array_equal(again, takes[0])
         pe.unload()
+    else:
+        print(f"real persona: skipped, no persona model at {pm}")
 
 print("read checks: ok")

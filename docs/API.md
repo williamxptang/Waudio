@@ -83,12 +83,12 @@ Read text aloud. Replaces what is being read now.
   out: the mood's speed — or, when Settings → Speech → **Mood speed: fixed** is on (`[read]`
   `mood_speed_fixed = true`, `mood_speed`), that speed for every part with a mood — 1.0 without a mood.
   The part reads at its persona's speed × this, kept within 0.5–2.0, × the reading speed.
-- `pace`: this part's own persona speed, 0.5–2.0 (e.g. an NPC who talks fast: `1.15`). It acts like
+- `pace`: this part's own persona speed, 0.5–2.0 (e.g. a character who talks fast: `1.15`). It acts like
   the persona's speed and multiplies with it and with the line's speed above, never replacing them:
   the part reads at pace × persona speed × line speed, kept within 0.5–2.0, × the reading speed. It
   doesn't change the persona, so it shares the persona's bake. Left out: 1.0. An app that takes it
   says `"pace": true` in `personas` and `status`; leave it out for an older one.
-- Limits: 200,000 characters in all (the rest is not read), 2,000 parts, 4 MB per request.
+- Limits: 200,000 characters in all (the rest is not read), 2,000 parts, 48 MB per request.
 - Errors: `nothing to read`, `no such voice`, `no such persona`, `no such mood`, `bad speed`, `bad pace`, `mood not for this age`, `not a request`, `too much text`,
   or why the app can't read now (e.g. dictating).
 
@@ -133,8 +133,8 @@ Each is `[name, label]`, and `tags` has what the app reads from each label (so n
 an optional `D·` (a default voice), then `[F|M][group][Name][mood]` (group: accent or race; mood
 optional) → `{"sex": "F" | "M" | null, "default": bool, "group", "name", "mood", "race", "accent", "age"}`;
 `{}` for a voice whose label has no tags (your recordings, the built-in voices).
-- `race`: the voice name's prefix (`"high-elf[Lhirena]"` → `"high-elf"`); a name without one is `"human"`.
-- `accent`: the group, unless it only names the race (`[High Elf]`: `null`; `[Kiwi]` on a clone: `"Kiwi"`).
+- `race`: the voice name's prefix (`"tin-robot[Cal]"` → `"tin-robot"`); a name without one is `"human"`.
+- `accent`: the group, unless it only names the race (`[Tin Robot]`: `null`; `[Kiwi]` on a copy of a voice: `"Kiwi"`).
 - `age`: `"Young"`, `"Adult"` or `"Old"` (`<voice>.age.txt`, set in Settings → Speech; none: `"Adult"`).
 ```json
 {"cmd": "voices"}
@@ -157,13 +157,52 @@ the moods' names (moods.json in the voices folder; none without it), for a part'
 `ages` lists the ages a voice can have, youngest first: `Young` (a young adult, about 18–25), `Adult` (the
 default) and `Old` (elderly); there are no child voices. `mood_ages` gives each mood the ages it suits
 (moods.json `{"text": …, "ages": ["Adult", "Old"]}`; none given: every age); the age gate is on moods, not
-personas. `persona_ages` stays for compatibility with older clients: every persona suits every age.
+personas. `default_age` is the age of a voice that has none of its own (`Adult`; the voice's tags say it too).
+`persona_ages` stays for compatibility with older clients: every persona suits every age.
 ```json
 {"cmd": "personas"}
 → {"ok": true, "pace": true, "personas": ["Calm & close", "Soft & breathy", ...], "moods": ["Angry", "Whisper", ...],
    "ages": ["Young", "Adult", "Old"], "persona_ages": {"Calm & close": ["Young", "Adult", "Old"], "Soft & breathy": ["Young", "Adult", "Old"], ...},
-   "mood_ages": {"Angry": ["Young", "Adult", "Old"], "Whisper": ["Adult", "Old"], ...}}
+   "mood_ages": {"Angry": ["Young", "Adult", "Old"], "Whisper": ["Adult", "Old"], ...}, "default_age": "Adult"}
 ```
+
+### `ocr`
+The text in a picture: `image` is a PNG or JPEG, base64 (at most 12 MB before encoding). The app reads it through
+its hub's page reading (Settings → Hub: the OCR route and its fallback, e.g. this Mac or the model server) as its
+own call, at the Live class; with the hub switched off, on this Mac only. A picture can take a while (a page
+reader that has to load first): clients wait up to 180 s for this command. The text is never logged.
+```json
+{"cmd": "ocr", "image": "iVBORw0KGgo..."}
+→ {"ok": true, "text": "The words in the picture.", "backend": "mac"}
+```
+Errors: `no picture` (none, or not base64), `not a PNG or JPEG`, `picture too large`, `couldn't read the picture: …`
+(the hub's reason), or the hub's own problem when it isn't running.
+
+### `pdf`
+A PDF's text as paragraphs, from page `first` (1 if left out) on: `data` is the PDF, base64 (at most 32 MB before
+encoding). A page with text gives its text; a page that is only a picture (a scan) is read by the page reading, as
+`ocr` reads a picture. One answer holds what one reading takes (200,000 characters, under 1 MB of answer) and at most
+60 s of page reading; `next` is the page to ask for next (`null`: the end). `ocr` lists the pages read from their
+picture, `unread` those that gave no text, and `ocr_error` (only when there was one) the page reading's reason a
+scanned page gave none. A call takes no further page after 90 s in all (at least one page is read; the limits are checked between pages,
+so one slow page can take longer). Clients wait up to 240 s for this command. The text is never logged.
+```json
+{"cmd": "pdf", "data": "JVBERi0xLjQK...", "first": 1}
+→ {"ok": true, "pages": 12, "first": 1, "last": 12, "next": null, "ocr": [3], "unread": [],
+   "parts": [{"page": 1, "text": "A paragraph."}, {"page": 1, "text": "The next one."}, ...]}
+```
+Errors: `no PDF`, `PDF too large`, `not a PDF`, `the PDF is locked with a password`, `the PDF can't be read (damaged)`,
+`the PDF has no pages`, `reading PDFs needs the pypdf package` (an optional package), `not a request` (a bad `first`).
+
+## The link
+
+Waudio for Chrome's plugin parts talk to their plugins' processes over one long-lived connection, the link (plan 8;
+docs/plugins.md, "An extension part"). It isn't a command: `{"cmd": "link"}` turns the connection into a link, answered
+`{"ok": true}`, and it stays open until either side closes it, one JSON object per line each way. Each line is an
+envelope `{"ch", "id", "body"}`: `ch` is `"core"` (the extension's own: its hello naming the assembly it runs, and the
+app's `{"cmd": "reload"}` after a new assembly) or `"plugin:<id>"` (that plugin's part and its process). The Chrome
+helper keeps one link for each Waudio for Chrome port, and splits a line over Chrome's 1 MB into pieces the extension
+joins (`{"ch", "id", "part", "of", "chunk"}`).
 
 ## Adding a command
 

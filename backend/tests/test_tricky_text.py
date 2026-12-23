@@ -16,6 +16,7 @@ The Chinese lines are read in the same English preset (no Chinese preset ships).
 
   python3 backend/tests/test_tricky_text.py [--real]
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import argparse, html, re, subprocess, sys, tempfile, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -34,7 +35,9 @@ CJK = re.compile(r"[㐀-鿿豈-﫿]")
 
 def lines():
     out = []
-    for raw in DATA.read_text().splitlines():
+    raws = DATA.read_text().splitlines()
+    assert raws, DATA
+    for raw in raws:
         if not raw.strip() or raw.startswith("#"):
             continue
         kind, sep, text = raw.partition("\t")
@@ -72,6 +75,26 @@ def page_folder():
     return root / "tmp" / "tricky-text"
 
 
+def forced_stall(tts, e):
+    """A ceiling of 5 frames makes every read of a real Qwen model run into it (its stop token is never drawn): the
+    engine's detector, which reads the result's token_count, must see it, read again, and say the line was cut."""
+    import logging
+    rows = []
+    class Seen(logging.Handler):
+        def emit(self, record): rows.append((record.levelname, record.getMessage()))
+    seen, log = Seen(), logging.getLogger("waudio")
+    was, tts.stall_frames = tts.stall_frames, lambda text: 5
+    log.addHandler(seen)
+    try:
+        cut = e.speak(PLAIN["en"], persona_text="")
+    finally:
+        log.removeHandler(seen); tts.stall_frames = was
+    again = [r for r in rows if r[0] == "WARNING" and "reading it again" in r[1]]
+    assert len(again) == tts.STALL_RETRIES and [r for r in rows if r[0] == "ERROR" and "is cut" in r[1]], f"the stall was not seen: {rows}"
+    assert 0 < len(cut) / e.sample_rate < 1.0, len(cut) / e.sample_rate  # about 5 frames' worth (0.4 s), not the sentence
+    print(f"  forced stall seen: {len(again)} re-reads, cut at {len(cut) / e.sample_rate:.2f}s", flush=True)
+
+
 def real():
     import numpy as np
     import soundfile as sf
@@ -90,10 +113,14 @@ def real():
                 rate = e.sample_rate
                 say = lambda text: e.speak(text, persona_text="")
                 en, zh = say(PLAIN["en"]), say(PLAIN["zh"])
+                if not e.is_breeze:
+                    forced_stall(tts, e)
                 per_letter = len(en) / rate / counts(PLAIN["en"])[0]
                 per_char = len(zh) / rate / counts(PLAIN["zh"])[1]
                 t0 = time.time()
-                for i, (kind, text) in enumerate(lines()):
+                tricky = lines()
+                assert tricky
+                for i, (kind, text) in enumerate(tricky):
                     audio = say(text)
                     letters, chars = counts(text)
                     want = letters * per_letter + chars * per_char
@@ -107,7 +134,9 @@ def real():
             finally:
                 e.unload()
     if len(runnable) > 1:
-        for text in {x for _, _, x, _, _, _ in rows}:
+        texts = {x for _, _, x, _, _, _ in rows}
+        assert texts
+        for text in texts:
             took = [(n, r, s) for n, _, x, _, r, s in rows if x == text]
             median = float(np.median([r for _, r, _ in took]))
             bad += [f"{n}: {s:.1f}s, {r / median:.1f}× the models' median at their own pace — {text}" for n, r, s in took if r > PEERS * median]

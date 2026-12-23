@@ -4,6 +4,7 @@ right runner picked, models no runner can use listed with the reason, placeholde
 
   python3 backend/tests/test_models.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import json, struct, sys, tempfile
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -16,7 +17,7 @@ def fake(folder, model_type, fmt=None, size=12_000_000, extra=None):
     header = json.dumps({"__metadata__": {"format": fmt}} if fmt else {"w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}).encode()
     with open(folder / "model.safetensors", "wb") as f:
         f.write(struct.pack("<Q", len(header)) + header)
-        f.write(b"\0" * size)
+        f.truncate(f.tell() + size)  # zeros the disk never writes (a sparse file)
 
 
 root = Path(tempfile.mkdtemp())

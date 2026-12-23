@@ -19,7 +19,8 @@ Each runner module defines:
         language     None for auto-detect, or a language name the model knows
         max_tokens   hard cap on generated tokens
         context      text that biases spelling (special terms), or "" (may be ignored)
-        should_stop  callable(text_so_far) -> bool; poll it and stop early when True
+        should_stop  callable(text_so_far) -> bool; poll it and stop early when True. It may raise (in a model
+                     worker it also sends the text so far, and a closed link raises there): let it propagate
         prefix       earlier raw output to continue from ("" = none; may be ignored)
         raw          the answer as the model wrote it, prefix included
     .rollback(raw, tokens) -> str   raw minus its last tokens, for the next prefix ("" if unsupported)

@@ -7,6 +7,7 @@ why it can't run, the settings refuse it, and loading one raises that reason bef
 
   python3 backend/tests/test_portability.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import ast, re, sys
 from pathlib import Path
 
@@ -33,7 +34,8 @@ def allowed(path):
     rel = path.relative_to(PKG)
     return (rel.parts[0] == "platforms" or rel == Path("browser_os/macos.py") or path in mac_runners()
             or rel == Path("engine/ocr/vlm.py")  # READER_RUNNER: macOS only (test_ocr_levels)
-            or rel == Path("priority.py"))  # wire_model only looks MLX up among loaded modules, never imports it (test_priority)
+            or rel in (Path("priority.py"), Path("modelserver/priority.py")))  # wire_model only looks MLX up among loaded
+    # modules, never imports it (test_priority); the model server's copy is the same code (test_modelserver_contract)
 
 
 def uses(path):
@@ -63,7 +65,7 @@ def off_the_mac_voice_models_say_why_and_load_no_library():
     for name, mtype in (("qwen", "qwen3_tts"), ("breeze", "breeze_tts")):
         (root / name).mkdir()
         (root / name / "config.json").write_text(json.dumps({"model_type": mtype, "quantization": {"bits": 4}}))
-        (root / name / "model.safetensors").write_bytes(b"x" * 11_000_000)
+        scratch.sized(root / name / "model.safetensors", b"x" * 8, 11_000_000)
     api = Api(SimpleNamespace(cfg=config.load(config.EXAMPLE)))
     models.PLATFORM = "linux"
     try:
@@ -87,7 +89,42 @@ def off_the_mac_voice_models_say_why_and_load_no_library():
     assert all(m["why"] == "" for m in tts.scan_models(root))  # on this Mac they run
 
 
+def off_the_mac_wbridge_starts_and_stops_nothing():
+    """No Wbridge folder (NO_FOLDER) and no launchctl: Start refuses before it touches the stopped file, Stop refuses
+    before any call or write, both in plain words."""
+    import tempfile
+    from waudio import wbridge
+    from waudio import platforms as osd
+    folder = Path(tempfile.mkdtemp())
+    (folder / "stopped").write_text("")
+    ran = []
+    saved = getattr(osd, "wbridge_start_argv", None)
+    osd.wbridge_start_argv = lambda uid, label: None  # as on Linux or Windows
+    try:
+        w = wbridge.Wbridge(folder=folder, run=lambda argv: ran.append(argv) or (0, ""))
+        try:
+            w.start(); raise AssertionError("Start must refuse where there is no launchctl")
+        except ValueError as e:
+            assert "isn't available on this computer" in str(e), e
+        assert (folder / "stopped").exists() and not ran, "a refused Start left the stopped file alone and ran nothing"
+        calls = []
+        n = wbridge.Wbridge(folder=wbridge.NO_FOLDER)
+        n.call = lambda *a, **k: calls.append(a)
+        for when in ("now", "idle"):
+            try:
+                n.stop(when); raise AssertionError("Stop must refuse with no folder")
+            except ValueError as e:
+                assert "isn't available on this computer" in str(e), e
+        assert not calls, calls
+    finally:
+        if saved is None:
+            del osd.wbridge_start_argv
+        else:
+            osd.wbridge_start_argv = saved
+
+
 off_the_mac_voice_models_say_why_and_load_no_library()
+off_the_mac_wbridge_starts_and_stops_nothing()
 files = sorted(PKG.rglob("*.py"))
 assert files and mac_runners(), "no source files or no macOS runner found"
 leaks = {f"{p.relative_to(PKG)}:{line}": what for p in files if not allowed(p) for line, what in uses(p)}

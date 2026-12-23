@@ -18,10 +18,13 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 from pathlib import Path
 
 import numpy as np
+
+from . import spoken
 
 log = logging.getLogger("waudio")
 
@@ -36,6 +39,12 @@ FRAMES_PER_CHAR = 4   # ~0.3 s: above slow Chinese; a pass that runs past it has
 MIN_FRAMES = 40
 STREAM_S = 0.96       # a chunk of speech this long at a time ([read] stream_chunk_s, 12 frames): each is decoded on its own,
 STREAM_MIN, STREAM_MAX = 0.32, 2.0  # and a join is rougher than the rest — 0.64–1 s sounds cleanest; smaller plays sooner
+LANGUAGE_ACCENT = {"zh": "Speak standard Mandarin Chinese.", "ja": "Speak standard Japanese."}  # instead of the voice's
+# a persona's accent, for a Chinese or Japanese piece: "with a standard British English accent", "and the slightest trace
+# of a French accent", "with a soft Old English lilt", "with a strong Japanese accent: r and l said alike, …",
+# "with crisp, precise, upper-class Received Pronunciation"
+ACCENT_CLAUSE = re.compile(r",?\s*\b(?:with|and|in) (?:the slightest |a slight |a )?(?:trace of )?(?:an? )?"
+                           r"(?:(?!\b(?:with|and|in)\b)[^.:;])*?\b(?:accent|lilt|Received Pronunciation)\b(?::[^.]*)?", re.I)
 CACHE_TOLERANCE = 0.1  # logits differ this much at most (rounding: ~0.01 of a spread of ~13)
 
 
@@ -106,12 +115,30 @@ def accent(wav):
         return ""
 
 
-def baked_sample(model, wav, words, persona_text, folder, model_name, should_stop=lambda: False, chunk_s=STREAM_S):
-    """The clip of this voice in this persona, made once. None if stopped while making it. The
-    recording itself if a clip can't be kept or came out wrong: reading goes on, without the persona.
-    A persona that names no accent bakes in plain English, so the voice's <stem>.accent.txt, if any,
-    goes before it."""
-    persona_text = " ".join(filter(None, (accent(wav), persona_text)))
+def without_accent(persona_text):
+    """The persona with its accent taken out ("Speak with a British accent, calm." -> "Speak calm.")."""
+    s = ACCENT_CLAUSE.sub("", persona_text or "")
+    s = re.sub(r"\bSpeak English\b", "Speak", s)
+    s = re.sub(r"\bSpeak\s*,\s*", "Speak ", s)
+    s = re.sub(r"(?:^|(?<=[.!?] ))Speak\s*\.\s*", "", s)  # nothing left of that sentence but "Speak."
+    s = re.sub(r"(?:^|(?<=[.!?] ))\s*,\s*(\w)", lambda m: m[1].upper(), s)  # "With a French accent, speak" -> "Speak"
+    return " ".join(s.split())
+
+
+def direction(wav, persona_text, lang=None):
+    """How the voice is asked to speak: its accent (<stem>.accent.txt) before the persona, since a persona
+    that names no accent comes out in plain English. A Chinese or Japanese piece (lang) gets that language's
+    own accent line and the persona without its accent instead: an English accent makes them sound foreign."""
+    if lang in LANGUAGE_ACCENT:
+        return " ".join(filter(None, (LANGUAGE_ACCENT[lang], without_accent(persona_text))))
+    return " ".join(filter(None, (accent(wav), persona_text)))
+
+
+def baked_sample(model, wav, words, persona_text, folder, model_name, should_stop=lambda: False, chunk_s=STREAM_S, lang=None):
+    """The clip of this voice in this persona, made once (once for each language: see direction). None if
+    stopped while making it. The recording itself if a clip can't be kept or came out wrong: reading goes on,
+    without the persona."""
+    persona_text = direction(wav, persona_text, lang)
     path = baked_path(wav, words, persona_text, folder, model_name)
     if path.is_file():
         return path
@@ -143,14 +170,15 @@ def baked_sample(model, wav, words, persona_text, folder, model_name, should_sto
 
 
 def speak(model, text, wav, words, persona_text, folder, model_name, should_stop=lambda: False, seed=None, on_chunk=None,
-          chunk_s=STREAM_S, mood=False):
+          chunk_s=STREAM_S, mood=False, sampling=None):
     """[chunks of audio], [] if stopped: text in this voice, copied from its baked clip. on_chunk(audio):
     each chunk as soon as it is made (playing starts before the sentence is finished), chunk_s seconds long.
     mood: persona_text starts with a mood; the clip alone carries little of it, so the reading pass is told it
-    too (with the voice's accent first, as when baking), at MOOD_CFG."""
-    source = baked_sample(model, wav, words, persona_text, folder, model_name, should_stop, chunk_s) if persona_text else wav
+    too (with the same accent as when baking), at MOOD_CFG. A Chinese or Japanese text is read in its own accent."""
+    lang = spoken.language(text)
+    source = baked_sample(model, wav, words, persona_text, folder, model_name, should_stop, chunk_s, lang) if persona_text else wav
     if source is None:
         return []
-    how = {"instruct": " ".join(filter(None, (accent(wav), persona_text))), "cfg_scale": MOOD_CFG} if mood and persona_text \
+    how = {"instruct": direction(wav, persona_text, lang), "cfg_scale": MOOD_CFG} if mood and persona_text \
         else {"cfg_scale": 1.0}
-    return _audio(model, text, source, words, should_stop, on_chunk, chunk_s, seed=seed, **how) or []
+    return _audio(model, text, source, words, should_stop, on_chunk, chunk_s, seed=seed, **how, **(sampling or {})) or []

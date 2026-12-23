@@ -2,13 +2,13 @@
 // load / unload, idle unload.
 import { api } from "../../api.js";
 import { ask, field, group, h, toast } from "../../ui.js";
-import { hideSwitch, hiding, idleSelect } from "./common.js";
+import { hideSwitch, hiding, idleSelect, routeSlice, whereItRuns } from "./common.js";
 
 export const id = "asr";
 export const title = "ASR";
 export const note = "Dictation: Qwen3-ASR builds converted for MLX run on this Mac (models it can't run, such as PyTorch originals for Linux or Windows, are hidden — or greyed out with the switch below off).";
 export const slice = (s) => [s.settings.engine.models_dir, s.settings.engine.model, s.settings.ui?.hide_unusable,
-  s.settings.engine.unload_after_minutes, s.status.loaded, s.status.loaded_model, s.status.state === "loading"];
+  s.settings.engine.unload_after_minutes, s.status.loaded, s.status.loaded_model, s.status.state === "loading", routeSlice(s, "asr")];
 // Load / Unload sits on the selected model's card; Memory keeps the idle-unload timer.
 
 let cache = { dir: null, models: [] };  // last scan, so polling re-renders don't re-scan
@@ -87,7 +87,8 @@ export function render(state, { save, rerender, refresh }) {
   else api.models().then((r) => { cache = r; fill(r.models); }).catch((err) => toast(err.message, true));
 
   return [
-    group("Dictation — models folder",
+    whereItRuns("asr", state, save, rerender),
+    group("Models folder",
       h("div", { class: "field stack" },
         h("div", { class: "folder-row" },
           h("span", { class: "code", title: e.models_dir }, e.models_dir),
@@ -97,7 +98,7 @@ export function render(state, { save, rerender, refresh }) {
           h("button", { class: "btn ghost sm", onClick: async () => { cache = await api.models(); rerender(); } }, "Rescan"))),
       list,
       hideSwitch(state, save)),
-    group("Dictation — memory",
+    group("Memory",
       field("Unload when idle", "Free the memory after a while without dictating. Shorter frees it sooner, but the next dictation waits while it loads again (about a second; it loads while you speak).",
         idleSelect(e.unload_after_minutes ?? 0, (v) => save("engine", "unload_after_minutes", v)))),
   ];

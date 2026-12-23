@@ -6,6 +6,7 @@ says to check the input, once. Run checks says a microphone that heard nothing a
 
   python3 backend/tests/test_silent_mic.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import shutil, sys, tempfile, threading, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -78,6 +79,7 @@ def run_checks_says_a_microphone_that_heard_nothing():
     class App:
         mic_lock, recording_voice = threading.Lock(), False
         class recorder: active = False
+        def claim_mic(self, take): return take()  # no plugins
     real = microphone.probe
     try:
         for peak, level in ((0.0, checks.YELLOW), (0.2, checks.GREEN)):
@@ -118,7 +120,7 @@ class FakeRec:
 
 a = A.App(); a.cfg["dictation"]["typing"] = "end"
 notes = []
-a.notify = notes.append
+a.notify = lambda m, **kw: notes.append(m)
 
 
 def the_app_reopens_a_silent_input_once_and_says_so():
@@ -143,7 +145,7 @@ def a_silent_input_with_nothing_to_switch_to_stops_the_dictation():
     def no_input(): raise RuntimeError("no input device")
     a.recorder.switch = no_input
     a.toggle()
-    wait_until(lambda: any("silent and no other input" in n for n in notes), what="the notice")
+    wait_until(lambda: "silent and no other input" in a.status_text(), what="the notice (as it stops: the menu says it)")
     wait_until(lambda: not a.recorder.active and a.pending == 0, what="the dictation to stop")
 
 

@@ -23,3 +23,18 @@ def find_loop(text):
         if reps >= reps_needed and tail.strip():
             return end + unit
     return None
+
+
+def repeat_loop(so_far):
+    """The model's stop check while it writes: the text so far ends in a repeat loop."""
+    return find_loop(so_far) is not None
+
+
+def never(so_far):
+    """No stop check: the model runs to its end or its token budget (the OCR harness's listening stage)."""
+    return False
+
+
+# The stop checks a runner may be given, by name: a model worker far away runs the check beside the model
+# (worker/remote.py sends the name, worker/__main__.py looks it up), so stopping costs no round trips.
+STOP_RULES = {"repeat_loop": repeat_loop, "never": never}

@@ -7,6 +7,7 @@ through it is at most SLOWER_MS slower than in this process. Slow set (~30 s).
   python3 backend/tests/test_memory.py [--config <config.toml>]
   (in a worktree, --config <the main checkout>/config.toml: the worktree's own copy is the example's)
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import gc, statistics, sys, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -59,10 +60,12 @@ assert not heavy, f"the engine imported {heavy}"
 
 def pass_ms(runner):
     t = time.perf_counter()
-    runner.transcribe(speech[:16000 * 4], "English", 100, "", lambda so_far: False)
+    runner.transcribe(speech[:16000 * 4], "English", 100, "", safeguards.never)  # a named stop check: a model worker
+    # far away runs only those (engine/safeguards STOP_RULES); a lambda there is refused
     return (time.perf_counter() - t) * 1000
 
 
+from waudio.engine import safeguards  # (no model library: only the stop checks)
 from waudio.engine import models  # last: loading here brings the model libraries into this process
 remote = models.load(cfg["engine"]["backend"], cfg["engine"]["model"])
 here = models.load_here(cfg["engine"]["backend"], cfg["engine"]["model"])

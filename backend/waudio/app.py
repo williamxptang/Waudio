@@ -15,8 +15,10 @@ import pystray
 from PIL import Image, ImageDraw
 
 from . import LOG_FILE, NAME, __version__, browsers, checks, config, health, priority
+from . import audio as sound
 from . import platforms as osd
 from .engine import SAMPLE_RATE, Engine, breeze, keyboard_choice, models, persona, segments, tts
+from .engine import engine as engine_module
 from .input.keyboard import Keyboard
 from .input.microphone import Recorder
 from .input.shortcut import check, describe
@@ -26,17 +28,19 @@ from .live import ROLLBACK_TOKENS, LiveSession, joiner
 from .reader import Reader
 from .server.api import Api
 from .server.waudio_api import ApiSocket
+from .plugins.link import Links
+from .hub import app as hub_app, options
+from .plugins import app as plugin_app
 from .server.server import Server
 
 log = logging.getLogger("waudio")
 
-# menu-bar icon: (colour, filled). Red only ever means "listening". None = macOS tints it to suit the
-# menu bar (black on a light one, white on a dark one), like its own icons.
-# Activity in the accent blues; red and yellow mean only a problem (health.py): the dot on the icon.
+# menu-bar icon: (colour, filled). None = macOS tints it to suit the menu bar (black on a light one, white on a dark
+# one), like its own icons. Activity in the accent blues. A problem (health.py) colours the whole icon, at full weight,
+# in macOS's own orange (something to look at) or red (something broken).
 ICON = {"idle": (None, True), "listening": ((64, 132, 230), True),
         "transcribing": ((96, 156, 222), True), "loading": ((127, 176, 214), True),
-        "off": (None, False), "attention": ((140, 140, 140), False), "blocked": ((140, 140, 140), False)}
-ICON_DOT = {"attention": (224, 176, 64), "blocked": (229, 72, 77)}
+        "off": (None, False), "attention": ((255, 149, 0), True), "blocked": ((255, 59, 48), True)}
 MIN_SECONDS = 0.4    # shorter recordings are treated as an accidental press
 IDLE_CHECK_S = 10    # how often "unload when idle" is checked: a 1-minute setting unloads within 1:10
 HISTORY = 10         # dictations kept in memory with their recordings (all texts: Settings → History)
@@ -55,7 +59,7 @@ HOSTED = os.environ.get("WAUDIO_HOST") == "1"  # started by packaging/<platform>
 
 def icon_image(state):
     """Two sound arcs facing each other around a dot (the app icon's ring), at 2x for the menu bar;
-    thin with a hollow dot when off or something is wrong (a yellow or red dot beside it)."""
+    thin with a hollow dot when off."""
     color, filled = ICON[state]
     color = color or (0, 0, 0)  # tinted by macOS (osd.tray_tint): only the shape counts
     img = Image.new("RGBA", (44, 44), (0, 0, 0, 0))
@@ -64,13 +68,17 @@ def icon_image(state):
     d.arc((5, 5, 39, 39), start=110, end=250, fill=color, width=width)  # listening
     d.arc((5, 5, 39, 39), start=290, end=70, fill=color, width=width)   # speaking
     d.ellipse((17, 17, 27, 27), fill=color if filled else None, outline=color, width=3)
-    if state in ICON_DOT:
-        d.ellipse((32, 1, 43, 12), fill=ICON_DOT[state])
     return img
 
 
 CAPPED = "Stopped at the length limit for one stretch of speech — its end may be missing"
 AX_DEAD = f"Accessibility isn't working, so {NAME} can't type — Settings → Permissions"
+NOTHING = "Didn't catch anything"
+MAX_NOTICE = 120  # characters: readable in the pill's longest notice (8 s at ~15 a second), on its two lines
+SLEPT_NOTE = "Cut off by sleep or screen lock"  # History's mark on a dictation sleep or lock ended (no notice is shown)
+NO_DICTATION = 0  # notify(of=…): a message about no dictation (History, copying…); recordings count from 1
+FAILED_TEXT = "[Transcribing failed]"  # History's text for a recording that failed (Transcribe again while it is kept)
+UNTRANSCRIBED = "[Not transcribed]"  # …and for one cancelled (sleep, lock, Esc) before any words were typed
 
 
 def ax_dead():
@@ -162,7 +170,16 @@ class App:
         self.loading = False
         self.pending = 0
         self.error = ""
-        self.notice = ("", 0.0)  # a short message for the menu (the pill shows only your words)
+        self.notice = ("", 0.0)  # a short message for the menu (notify(): the pill shows it too)
+        self.unread = ""  # the recording's own reason given while it records (microphone switched…): a notice at the stop
+        self.unread_stays = False  # it says the typing failed: a later message doesn't replace it
+        self.collecting = False  # a dictation is starting or recording: its own reason is kept for its stop (unread)
+        self.note_lock = threading.RLock()  # those change together (notify may be called under it): a message never lands between a stop's read
+        self.hint = ""  # the newest message about something else given while it records: the hint row only, never at the stop
+        self.slept_count = 0  # dictations sleep or lock ended since History was last opened: the menu says so (no notice)
+        self.memory_no = 0  # recent-list entries not on disk (History off…) are numbered m1, m2…: Settings → History
+        self.recording_no = 0  # the number (session) the recording in progress has, or will have once it opens
+        self.starting = False  # a dictation's microphone is opening (_start): it counts as recording
         self.missing = []
         self.offering = threading.Event()  # a restart dialog is open
         self.restart_needed = False        # "Later" in that dialog: the shortcut is deaf until a restart
@@ -186,6 +203,14 @@ class App:
         self.esc_at = 0.0          # a long dictation's first Esc (monotonic): a second one soon cancels it
         self.dictation_language = None  # the keyboard's language for this dictation, None = detect
         self.locked = False        # screen locked or Mac asleep: the shortcut does nothing
+        self.sleeps = 0            # times the Mac slept or locked: a dictation stopped before one never pastes after it
+        self.sleep_lock = threading.Lock()  # locked and sleeps change together (a stop reads both at once)
+        self.paste_lock = threading.RLock()  # a queued paste checks them and pastes under it, a live session checks its
+        # cancel and types under it: a sleep (flags first, then cancels, then waits for this lock) lets one under way
+        # end and none start after it; a start or stop never waits for it
+        self.live_of = (0, None)  # the newest dictation's live session (from its start on)
+        self.working = set()  # dictations stopped and still being transcribed (their outcome is still to come)
+        self.stopping = None  # (dictation, its live session or None) while a stop closes its microphone
         self.recheck_lock = False  # woke onto a locked screen: ask macOS again (is_locked)
         self.running = []          # live sessions not finished yet (a stopped one may still be correcting)
         self.keyboard_lock = threading.Lock()  # one keyboard (re)start at a time
@@ -199,18 +224,29 @@ class App:
         if self.stuck_marker.exists():  # the last engine restarted itself because the mic hung
             self.stuck_marker.unlink(missing_ok=True)
             self.notice = (f"The microphone got stuck — {NAME} restarted itself", time.monotonic())
+        self.before_host = self.notice[0]  # said before the host could draw: _icon_ready shows it once it can
         self._unmute_others()  # a previous run crashed while it had muted the Mac
-        self.icon_ready = threading.Event()
+        self.icon_running = threading.Event()  # pystray's loop is going: its stop() ends it (quit)
+        self.icon_ready = threading.Event()    # …and the icon is shown: it may be redrawn (refresh)
+        self._quitting = False
         self.refresh_lock = threading.Lock()  # own lock, so refresh() is safe to call from anywhere
         self.refresh_queued = False
         self.shown_state = "loading"  # the image the icon is created with
         self.icon = None
         self.reader = Reader(self.cfg["read"], hud=osd.hud, on_change=self.refresh, on_error=self._read_failed)
+        # the owner's options for the local voice model being read with (Settings → Model → TTS, its ⚙︎), read live
+        self.reader.engine.options = lambda model: options.local_voice(self.cfg.get("hub") or {}, model)
         self.harness = HarnessRun()  # Settings → Developer → OCR (its own process; stopped on quit)
         self.recording_voice = False  # Settings → Speech is recording your voice sample
         self.read_busy = threading.Lock()  # one read-shortcut press handled at a time (it copies)
         self.server = Server(Api(self))
         self.api_socket = ApiSocket(self)  # the Waudio API: other programs' way in (docs/API.md); started by run()
+        self.links = Links(self._link_envelope)  # Waudio for Chrome's links, for its plugin parts (docs/API.md)
+        self.extension = None  # the last assembly of Waudio for Chrome (plugins/app.py), for Settings → Browsers
+        self.hub = None  # the hub (plan 6: one API for dictation, read-aloud, pages and the LLM); started by run()
+        self.hub_problem = None  # why the hub is off, in words (Settings → Hub says it)
+        self.settings_lock = threading.RLock()  # the settings page's saves, one at a time (a hub restart included)
+        self.plugins = None  # the plugin host (docs/plugins.md; None when [plugins] is wrong); started by run()
         osd.HOST_COMMANDS["pill_spot"] = self.pill_spot  # where you dropped the pill (Settings → Pill → Place…)
         osd.HOST_COMMANDS["pill_placing"] = self.pill_placed  # the host ended placing mode itself (after 2 minutes)
         self.pill_placing = False  # Settings → Pill → Place… is on: the page shows Done
@@ -318,9 +354,39 @@ class App:
                 "login_available": bool(osd.app_path()), "pill_placing": self.pill_placing,
                 "read": self.read_snapshot(),
                 "browsers": self.browsers_snapshot(),
-                "history": {"count": self.store.count(), "version": self.store.version,
+                "history": {"count": self.store.count() + len(self.memory_entries()), "version": self.store.version,
                             "file": str(self.store.path)},
+                "hub": self.hub_snapshot(),
+                "plugins_on": self.plugins is not None,
+                "plugins_state": {pid: self.plugins.state(pid) for pid in list(self.plugins.plugins)} if self.plugins else {},
                 "log": str(osd.log_dir() / LOG_FILE)}
+
+    def hub_snapshot(self):
+        """Settings → Model / Hub: the hub's settings as running, each backend's health in a word, and what needs the
+        owner (all local: the model server's own details are fetched by the pages that show them)."""
+        hub = self.hub
+        if hub is None:
+            return {"on": False, "problem": self.hub_problem}
+        if not hub.settings.on:
+            return {"on": False, "problem": "The hub is switched off (Hub → Overview)"}
+        s = hub.settings
+        return {"on": True,
+                # (server_name: not a setting: the name the model server gives itself, which every page writes)
+                "settings": {**{k: getattr(s, k) for k in s.__dataclass_fields__}, "server_name": hub.router.shown("server")},
+                "backends": hub.router.status(), "attention": hub.attention.list(),
+                # the model server's models by service ({role: {engine, state, model}}), as its status last said them
+                "server_models": getattr(hub.router.backends.get("server"), "models", {}) or {},
+                "wbridge_key": bool(hub.router.backends["wbridge"].key_saved())}  # what the hub holds: no keychain call here
+
+    def _link_envelope(self, env, link):
+        """An envelope from Waudio for Chrome's link: a plugin part's goes to its plugin's process."""
+        pid = env["ch"].removeprefix("plugin:") if env["ch"].startswith("plugin:") else None
+        host = self.plugins
+        if pid and host is not None:
+            try:
+                host.part_message(pid, env.get("body"))
+            except Exception as e:  # (PluginError: not ready, off…): the part hears nothing, as from a stopped process
+                log.info(f"link: {pid}: {e}")
 
     def browsers_snapshot(self):
         """Settings → Permissions → Browsers: Safari (from the host) and each Chromium browser — read
@@ -333,7 +399,15 @@ class App:
                 log.warning(f"browsers: {type(e).__name__}")
                 chromium = []
             self._browsers = (now, chromium)
-        return {"safari": osd.safari_extension(), "chromium": self._browsers[1]}
+        host, ext = self.plugins, self.extension
+        parts = []
+        if ext:
+            adds = {p["id"]: p["extension"] for p in host.list()} if host is not None else {}
+            parts = [{"id": pid, "adds": adds.get(pid) or []} for pid in ext.get("parts", [])]
+        chromium = browsers.with_links(self._browsers[1], self.links.status(), (ext or {}).get("stamp"))
+        return {"safari": osd.safari_extension(), "chromium": chromium,
+                "assembled": {"folder": str(browsers.extension_dir()), "parts": parts,
+                              "refused": (ext or {}).get("refused", {}), "linked": len(self.links.status())}}
 
     def refresh(self):
         """Update the menu-bar icon on the main thread. Only once pystray has finished creating it
@@ -358,30 +432,152 @@ class App:
             self.icon.update_menu()
         osd.run_on_main(update)
 
-    def notify(self, text):
-        """A status message (didn't catch anything, stopped typing…) for the menu-bar menu: the
-        pill shows only the words you dictate."""
-        self.notice = (text, time.monotonic())
-        log.info(f"notice: {text}")
+    def notify(self, text, ends=None, at_stop=True, of=None):
+        """A status message (didn't catch anything, not pasted…): the menu-bar menu keeps it 30 s, and
+        - nothing recording or reading aloud: the pill shows it as a notice, VoiceOver reads it (the host;
+          even with the pill off), and the lines of work behind it (transcribing, done) wait until it has
+          been shown its time;
+        - recording: the pill's hint row shows it (the listening pill stays), not read out — the
+          microphone would hear it. One about the recording itself (the limit, a silent microphone…) is
+          its stop's notice; one about something else (an older dictation's outcome) is the hint row only;
+        - reading aloud: VoiceOver only; the pill keeps the sentence being read.
+        at_stop=False: about now only (stop dictating first, the microphone switched): the hint row while
+        recording, not again at the stop.
+        ends: the dictation whose work this message ends (didn't catch anything, not pasted, failed): when
+        it is the newest, the host is told its work ended first ("ended"), so it doesn't bring its
+        transcribing back after the notice (a notice in the middle of work still going on gives way to it).
+        of: the dictation the message is about when that isn't `ends` nor the recording in progress (an older
+        one's; NO_DICTATION: History, copying)."""
+        with self.note_lock:  # kept or shown in one step: a stop or cancel taking its reason comes before or after
+            collected = not self.recording_voice and self._collect(text, ends, of, at_stop)
+            if not (self.recorder.active and self.unread_stays):  # a typing failure stays the menu's message too
+                self.notice = (text, time.monotonic())
+            log.info(f"notice: {text}")
+            if self.recording_voice:
+                pass  # Settings → Speech records a voice sample: the menu only (no pill; VoiceOver would be recorded)
+            elif collected:
+                osd.pill_note(text)
+            elif ends is not None and self._newest(ends) and not self.reader.active:
+                osd.hud("ended")  # its work is over: nothing waits behind the notice
+                osd.hud("notice", text)
+            elif self.reader.active:
+                osd.announce(text)
+            else:
+                osd.hud("notice", text)
         self.refresh()
+
+    def _collect(self, text, ends, of, at_stop):
+        """A message given while a dictation starts or records (-> True: the hint row shows it). Its own reason
+        (at_stop) is kept for its stop's notice; one about something else is the hint row only."""
+        with self.note_lock:
+            if not self.collecting:
+                return False
+            about = ends if ends is not None else of
+            if about is None or about == self.recording_no:
+                if at_stop and not self.unread_stays:
+                    self.unread = text
+            else:
+                self.hint = text
+            return True
+
+    def _close_failed(self, why="", slept=False):
+        """The microphone failed to close (stop, cancel, or a start sleep aborted): nothing of the dictation is left
+        behind — no stop under way, its live session cut off (nothing more typed; the worker lets it go), the other
+        apps' sound back. why: the reason it ended (Accessibility), its notice; else its own reason (the limit…).
+        slept: sleep or lock ended it — no notice; History marks what it kept."""
+        self.stopping = None
+        live, self.live = self.live, None
+        if live:
+            live.cancel()
+            self._keep(live, None, FAILED_TEXT if getattr(live, "broke", False) else UNTRANSCRIBED)  # its words typed
+            if slept:                                                                                 # (caller: self.lock)
+                self._mark_slept(live)
+        try:
+            self._unmute_others()
+        except Exception:
+            log.exception("unmuting the other apps failed")
+        osd.hud("hide")  # (no "listening" left over)
+        with self.note_lock:
+            own = self._take_notes()
+            told = "" if slept else why or own
+            if told:
+                self.notify(told, of=NO_DICTATION)
+        self.refresh()  # (the menu: no "■ Stop dictation" left over)
+
+    def _take_notes(self, collecting=False):
+        """-> the own reason given while it recorded, now cleared; collecting: from now on (a start)."""
+        with self.note_lock:
+            own = self.unread
+            self.unread, self.unread_stays, self.hint, self.collecting = "", False, "", collecting
+        return own
+
+    def _mark_slept(self, session=None, entry=None):
+        """Sleep or lock ended this dictation and History (or the recent list) kept it: its entry says so and the
+        menu counts it until History is opened — a lasting mark, never a notice (nobody sees the screen then)."""
+        e = entry if entry is not None else getattr(session, "entry", None)
+        if e is None or e.get("note"):
+            return
+        e["note"] = SLEPT_NOTE
+        if e.get("id"):
+            try:
+                self.store.note(e["id"], SLEPT_NOTE)
+            except Exception:
+                log.exception("marking the history entry failed")
+        self.store.touch()
+        with self.note_lock:
+            self.slept_count += 1
+        self.refresh()
+
+    def history_seen(self):
+        """History was opened: the menu's count of dictations sleep cut off is cleared."""
+        with self.note_lock:
+            seen, self.slept_count = self.slept_count, 0
+        if seen:
+            self.refresh()
+    def _newest(self, dictation):
+        """Dictation `dictation` is the newest one, no longer recording, and nothing is read aloud: its pill
+        lines may be drawn (an older one finishing draws nothing over a newer one, recording or being
+        transcribed, nor over the sentence being read)."""
+        return dictation == self.session and not self.recorder.active and not self.starting and not self.reader.active
+
+    def _pill_done(self, dictation, state, text=""):
+        """A transcription's last pill line (done with its words), only for the newest dictation."""
+        if self._newest(dictation):
+            osd.hud(state, text)
 
     def send_pill_style(self):
         """The pill's settings, with the dictation shortcut its key hints show (Stop …)."""
         osd.pill_style({**self.cfg.get("pill", {}), "stop_key": self.shortcut_label()}, self.cfg["ui"].get("theme", "system"))
 
     def _icon_ready(self, icon):
-        """pystray's setup hook: runs once the menu-bar icon exists and its event loop is going."""
-        icon.visible = True
-        self.icon_ready.set()
-        self.refresh()
+        """pystray's setup hook: runs once the menu-bar icon exists and its event loop is going — on a thread of its
+        own. The icon is shown on the main thread: shown from that thread, macOS drops drawing changes ("Setting
+        NSStatusItem property on background thread. This is unsupported") and the icon can end up blank."""
+        self.icon_running.set()
+
+        def show():
+            if self._quitting:  # quit came first: the icon is going away
+                return
+            try:
+                icon.visible = True
+            except Exception:
+                return log.exception("the menu-bar icon could not be shown")
+            self.icon_ready.set()
+            self.refresh()
+        osd.run_on_main(show)
+        early, self.before_host = self.before_host, ""
+        if early and self.notice[0] == early and not (self.recorder.active or self.starting):  # still the message,
+            osd.hud("notice", early)  # nothing since (the microphone got stuck and we restarted): pill and VoiceOver
 
     # ---------- dictation ----------
     def is_locked(self):
         """self.locked, asked again after waking onto a locked screen: the unlock notice can beat
         macOS's own flag, no second one comes, and the shortcut would stay off until a restart."""
         if self.recheck_lock and osd.screen_locked() is False:
-            self.locked = self.recheck_lock = False
-            log.info("screen unlocked after all: shortcut back on")
+            with self.sleep_lock:
+                if self.recheck_lock:  # (a sleep meanwhile cleared it: that one stands)
+                    self.locked = self.recheck_lock = False
+                    log.info("screen unlocked after all: shortcut back on")
         return self.locked
 
     def on_shortcut(self):
@@ -401,7 +597,7 @@ class App:
         if self.recording_voice:
             return self.notify("Finish recording the voice sample first")
         if self.recorder.active:
-            return self.notify("Stop dictating first, then read aloud")
+            return self.notify("Stop dictating first, then read aloud", at_stop=False)
         if not self.read_busy.acquire(blocking=False):
             return log.info("read shortcut ignored: still getting the last selection")
         try:
@@ -414,6 +610,8 @@ class App:
                     return self.notify(f"Select some text first, then press {self.read_label()}")
                 if not self.reader.read(text):
                     return self.notify("Nothing to read in the selection")
+                if self.locked:  # sleep began just as it started (its stop of the reader came first): stopped too
+                    self.reader.stop()
         finally:
             self.read_busy.release()
 
@@ -427,14 +625,21 @@ class App:
             raise ValueError("finish the dictation first")
         r = self.cfg["read"]
         sample = self.PREVIEW.get(r.get("language", "auto"), self.PREVIEW["english"])
+        if self.is_locked():
+            raise ValueError("the Mac is locked")
         if not mood:
-            return self.reader.read(sample)
+            started = self.reader.read(sample)
+            if self.locked:  # sleep began just as it started (its stop of the reader came first): stopped too
+                self.reader.stop()
+            return started
         if not isinstance(mood, str) or mood not in tts.moods(r.get("voices_dir", "")):
             raise ValueError(f"no mood {mood!r} in moods.json")
         if tts.voice_age(r.get("voice", ""), r.get("voices_dir", "")) not in tts.mood_ages(r.get("voices_dir", ""))[mood]:
             raise ValueError(f"the mood {mood!r} is not for this voice's age")
         how, pace = tts.part_way(None, mood, None, None, r)
         self.reader.read_parts([(sample, None, how, pace)])
+        if self.locked:  # (as above)
+            self.reader.stop()
 
     def record_voice(self, seconds=8):
         """Settings → Speech → Record: your voice for 'seconds', its words written down by the
@@ -444,7 +649,14 @@ class App:
         with self.lock:
             if self.recorder.active or self.recording_voice:
                 raise ValueError("finish the dictation first")
-            self.recording_voice = True
+
+            def take():
+                self.recording_voice = True
+                return True
+
+            got = self.claim_mic(take)
+            if isinstance(got, str):
+                raise ValueError(f"the microphone is in use by {got}: try again when it's done")
         self.reader.stop()
         audio = None
         try:
@@ -576,17 +788,21 @@ class App:
             elif not self.reader.read_parts(parts):
                 why = "Nothing to read in the selection"
             else:
+                if self.locked:  # sleep began just as it started (its stop of the reader came first): stopped too
+                    self.reader.stop()
                 return None
-        self.notify(why)
+        self.notify(why, at_stop=False)
         return why
 
     def read_again(self):
-        if self.reader.last_parts and not self.recorder.active:
+        if self.reader.last_parts and not self.recorder.active and not self.is_locked():
             self.reader.read_parts(self.reader.last_parts)  # in the voices it was read in
+            if self.locked:  # sleep began just as it started (its stop of the reader came first): stopped too
+                self.reader.stop()
 
     def _read_failed(self, kind, message):
         self._sound("error")
-        self.notify(message)
+        self.notify(message, of=NO_DICTATION)
         if kind == "voice":
             self.open_settings("speech")
 
@@ -611,6 +827,26 @@ class App:
                 self._stop()
         self.refresh()
 
+    def claim_mic(self, take):
+        """The app's own claim on the microphone: take() (-> True when claimed), in one step with the plugins' leases.
+        -> the holder of a plugin's exclusive lease (then nothing was taken), or what take() said."""
+        if self.plugins is None:
+            return take()
+        got = self.plugins.devices.app_takes("mic", take)
+        return self.plugins.name_of(got) if isinstance(got, str) else got
+
+    def mic_using(self):
+        """Who of the app's own is using the microphone now, or None (a plugin may then take it alone)."""
+        if self.recorder.active or self.recording_voice or self.starting or self.mic_lock.locked():
+            return f"{NAME}'s own recording"
+        return None
+
+    def mic_taken(self):
+        """Who holds the microphone alone (a plugin's measurement lease), or None: then nothing of the app's records."""
+        if self.plugins is not None and not self.plugins.devices.may_use("mic", "waudio"):
+            return self.plugins.name_of(self.plugins.devices.holder_of("mic") or "a plugin")
+        return None
+
     def _start(self):
         self.reader.stop()  # the microphone must not hear the speakers
         self._read_keyboard()  # your keyboard layout may have changed
@@ -626,25 +862,51 @@ class App:
             log.warning("accessibility doesn't work: not starting a dictation")
             self._sound("error")
             self.notify(AX_DEAD)
-            osd.hud("hide")
             return
-        if not self.mic_lock.acquire(blocking=False):  # Run checks has the microphone for a second
+        got = self.claim_mic(lambda: self.mic_lock.acquire(blocking=False))
+        if isinstance(got, str):
+            self._sound("error")  # a plugin measures with the mic, alone (its exclusive lease): dictation waits
+            self.notify(f"The microphone is in use by {got} — press again when it's done")
+            return
+        if not got:  # Run checks has the microphone for a second
             self._sound("error")
             self.notify("Checking the microphone — press again in a second")
-            osd.hud("hide")
             return
+        self.recording_no = self.session + 1  # it is this recording's (numbered once the microphone is open)
+        self._take_notes(collecting=True)  # before the microphone starts: from then on
+        self.notice = ("", 0.0)  # an old message no longer applies (one from now on is kept, menu included)
+        self.starting = True  # the microphone is opening (it takes a moment): a message now is this recording's
+        with self.sleep_lock:
+            sleeps = self.sleeps  # a sleep or lock while it opens (even unlocked again by then): no dictation after all
         try:
             self.recorder.start()
         except Exception as e:
+            self.starting = False
             log.exception("microphone failed")
             self.error = f"microphone: {e}"
             self._sound("error")
-            osd.hud("hide")
+            with self.note_lock:  # taken and said in one step: a message from elsewhere comes after
+                own = self._take_notes()
+                if own:  # came while it was opening: the failure of what you just did is the message
+                    log.info(f"not shown, the microphone failure is: {own}")
+                idle = None if self.pending or self.running else self.session  # no work left behind the pill: ended
+                self.notify("The microphone didn't start — check System Settings → Sound → Input", ends=idle)
             return
         finally:
             self.mic_lock.release()
+        self.starting = False  # recording now
+        with self.sleep_lock:
+            slept = self.sleeps != sleeps
+        if self.is_locked() or slept:  # the Mac slept or locked while the microphone opened
+            try:
+                self.recorder.stop()
+            except BaseException:
+                self._close_failed(slept=True)
+                raise
+            log.info("sleep or screen lock while the microphone opened: not dictating")
+            self._take_notes()  # (nothing recorded: nothing to say, nothing kept)
+            return
         self.error = ""
-        self.notice = ("", 0.0)  # an old message no longer applies
         self.focus_lost = False
         self.field = field
         self.target_app = osd.focused_app()
@@ -659,8 +921,10 @@ class App:
             mute = threading.Timer(MUTE_AFTER_S, self._mute_others, args=(self.session + 1,))  # after the start sound
             mute.daemon = True
             mute.start()
+        self.session += 1  # first: an older live session checks it before drawing
         osd.hud("listening")
-        self.session += 1
+        if self.unread or self.hint:  # given as the microphone started: the listening pill cleared its hint row
+            osd.pill_note(self.unread or self.hint)
         threading.Thread(target=self._watch_focus, args=(self.session, osd.focus_target()), daemon=True).start()
         threading.Thread(target=self._watch_recording, args=(self.session,), daemon=True).start()
         self.esc_at = 0.0
@@ -703,34 +967,50 @@ class App:
         out = LiveOutput(prev.clipboard if prev else None)
         strict = self.dictation_language is not None
         capped = []  # told once a dictation: a live piece is transcribed again at every tick
+        me, dictation = [], self.session  # this session, once made; its number
         def transcribe(audio, language=None, prefix="", draft=""):
-            r = self.engine.transcribe(audio, language=language, prefix=prefix, strict=strict, draft=draft)
-            if r.capped and not capped:
+            try:  # Esc (or sleep) stops a pass on the model server at once: nothing of it would be typed anyway
+                r = self.engine.transcribe(audio, language=language, prefix=prefix, strict=strict, draft=draft,
+                                           should_cancel=lambda: bool(me and me[0].cancelled))
+            except engine_module.Cancelled:
+                return "", None, ""
+            if r.capped and not capped and not (me and me[0].cancelled):  # not once cancelled (Esc, sleep)
                 capped.append(True)
                 log.warning(f"live: {r.audio_s}s piece ran to the token budget")
-                self.notify(CAPPED)
+                self.notify(CAPPED, of=dictation)
             return r.text, r.language, r.raw
 
         self.live = LiveSession(transcribe, out, self.recorder.snapshot,
                                 SAMPLE_RATE, self.cfg["dictation"].get("pause_ms", 800) / 1000,
-                                show=lambda done, unfinished: osd.hud("live", f"{done[-80:]}\x01{unfinished[-40:]}"),
+                                show=lambda done, unfinished: None if dictation != self.session or self.recording_voice or self.reader.active
+                                else osd.hud("live", f"{done[-80:]}\x01{unfinished[-40:]}"),  # not over a newer dictation
                                 mode=mode, position=self.recorder.position,
                                 final_check=self.cfg["dictation"].get("final_check", True),
                                 trim_pauses=self.cfg["dictation"].get("trim_pauses", True),
                                 pause_by_speech=self.cfg["dictation"].get("pause_by_speech", True),
                                 rollback=lambda raw: self.engine.rollback(raw, ROLLBACK_TOKENS),
-                                gate=self.speech_gate(), language=self.dictation_language)
+                                gate=self.speech_gate(), language=self.dictation_language,
+                                typing_lock=self.paste_lock,  # a sleep waits for a change under way, none after
+                                halt=lambda: self.locked)  # (from the moment sleep begins, before it cancels it)
         self.live.output = out
+        self.live_of = (self.session, self.live)  # (a sleep that read this dictation as it started finds it here)
+        me.append(self.live)
+        self.live.dictation = dictation
         self.running.append(self.live)
         self.pending += 1  # under self.lock
         self.jobs.put(("live", self.live))
 
     def remember(self, text, audio=None, language=None, app=None):
+        """-> True if History on disk got it (see _remember)."""
+        return self._remember(text, audio, language, app)[0]
+
+    def _remember(self, text, audio=None, language=None, app=None):
         """Add a dictation to the recent list (the newest few keep their audio, in memory only) and to the
         history on disk (Settings → History, when history is on; the recording too with keep_audio). app: the process id
-        the dictation was for (default: the current one — a queued older one passes its own)."""
+        the dictation was for (default: the current one — a queued older one passes its own).
+        -> (History on disk got it — not with History off, nor when the write failed; the recent list's entry)."""
         if not text and audio is None:
-            return
+            return False, None
         entry = None
         if text:
             try:
@@ -739,12 +1019,17 @@ class App:
                                        len(audio) / SAMPLE_RATE if audio is not None else None, audio)
             except Exception:
                 log.exception("saving to the history failed")
-        self.history.append({"text": text, "at": time.strftime("%H:%M"), "audio": audio,
-                             "id": entry["id"] if entry else None})
+        mine = {"text": text, "at": time.strftime("%H:%M"), "audio": audio, "id": entry["id"] if entry else None,
+                "t": time.time(), "lang": language}
+        if entry is None:  # not on disk (History off, a failed write): its recording is still here for a while
+            self.memory_no += 1
+            mine["mem"] = f"m{self.memory_no}"
+        self.history.append(mine)
         for old in list(self.history)[:-HISTORY_AUDIO]:
             old["audio"] = None
         self.store.touch()  # the History page redraws with the right Transcribe again buttons
         self.refresh()
+        return entry is not None, mine
 
     def prune_history(self):
         """Old entries out of the history; the recent list drops them too."""
@@ -756,35 +1041,63 @@ class App:
             self.refresh()
 
     def forget(self, entry_id):
-        """A history entry was deleted (None: all of them): the recent list drops it too."""
-        keep = [e for e in self.history if entry_id is not None and e.get("id") != entry_id]
+        """A history entry was deleted (None: all of them): the recent list drops it too (an m1… one: only there)."""
+        keep = [e for e in self.history if entry_id is not None and entry_id not in (e.get("id"), e.get("mem"))]
         self.history.clear()
         self.history.extend(keep)
+        self.store.touch()  # the History page redraws (its in-memory rows too)
         self.refresh()
 
-    def cancel(self, keep_audio=False, session=None):
+    def cancel(self, keep_audio=False, session=None, why=None, slept=False):
         """Stop listening without transcribing or correcting anything more (menu → Cancel). In live
         modes what is already typed stays as it is. keep_audio: keep the recording in the recent list.
-        session: only that dictation (a watcher's check may be stale by now). -> True if it stopped one."""
+        session: only that dictation (a watcher's check may be stale by now). -> False if it stopped none, else
+        "kept" (History on disk has it) or "stopped". why(kept): the notice of why it stopped (Accessibility).
+        slept: sleep or lock stopped it — no notice (nobody sees the screen); History marks what it kept."""
         if self.recording_voice:
             return False
         with self.lock:
             if not self.recorder.active or (session is not None and session != self.session):
                 return False
-            live, self.live = self.live, None
-            if live:
-                live.remembered = True  # the recent list is handled here, not by the worker
-                live.cancel()  # first: a pass still running types nothing more
-            audio = self.recorder.stop()
+            stopped = self.session
+            with self.note_lock:  # cancelled and let go in one step: a pass failing now is either still this
+                live, self.live = self.live, None  # recording's (said with it) or cancelled (quiet), never between
+                if live:
+                    live.remembered = True  # the recent list is decided here (under the lock), not by the worker
+                    live.cancel()  # first: a pass still running types nothing more
+            try:
+                audio = self.recorder.stop()
+            except BaseException:
+                if live and live.text.strip():  # what it typed is kept all the same (its recording never came)
+                    live.saved, live.entry = self._remember(live.text.strip() + (f" {FAILED_TEXT}" if getattr(
+                        live, "broke", False) else ""), None, live.language)
+                self._close_failed(why(bool(live and getattr(live, "saved", False))) if why else "", slept)  # (its
+                # live session already cancelled above; its words, if any, in History now: said so)
+                raise
             self._unmute_others()
             self._sound("stop")
             text = live.text.strip(" ") if live else ""
-            if text or (keep_audio and len(audio) >= MIN_SECONDS * SAMPLE_RATE):
-                self.remember(text, audio if keep_audio else None)
+            failed = getattr(live, "broke", False)
+            if not text.strip():  # nothing typed yet (a Return you pressed is no text)
+                text = ""
+                if keep_audio and not self._silent(audio):  # History keeps it all the same, its recording too
+                    text = FAILED_TEXT if failed else UNTRANSCRIBED  # (silent: nothing kept, no slot taken)
+            elif failed:  # words typed before it failed: History says so after them
+                text = f"{text.rstrip()} {FAILED_TEXT}"
+            kept, entry = self._remember(text, audio if keep_audio else None,
+                                         live.language if live else self.dictation_language) if text else (False, None)
+            if live:  # a pass that fails after this adds its note to this entry (the worker, under the lock)
+                live.entry, live.saved = entry, kept
             log.info("dictation cancelled")
             osd.hud("hide")
+            with self.note_lock:  # its own reason goes (you cancelled it, or something else ended it: that is said)
+                self._take_notes()
+                if why:
+                    self.notify(why(kept), of=stopped)
+            if slept and entry is not None:
+                self._mark_slept(entry=entry)
         self.refresh()
-        return True
+        return "kept" if kept else "stopped"  # kept: History on disk got it (its words or a note)
 
     def start_silence(self):
         """Seconds at the start of every recording returned as silence, so the start sound the
@@ -879,7 +1192,7 @@ class App:
         """While recording, every 0.25 s:
         - the microphone: if it stopped delivering (unplugged, Bluetooth switching, lid closed) or
           sends pure digital silence (a muted headset), carry on with the system's current input
-          once, then say so in the menu;
+          once, then say so (notify: the pill's hint row now, again as the dictation ends; the menu);
         - live typing: if Accessibility stops working, end the dictation where it is (typing would vanish);
         - hold mode: if the key is no longer physically down (its key-up was lost while macOS had
           switched the keyboard hook off), stop as if it had been released."""
@@ -889,8 +1202,8 @@ class App:
             time.sleep(0.25)
             if self.live is not None and session == self.session and ax_dead():
                 log.warning("accessibility stopped working mid-dictation: ending it where it is")
-                if self.cancel(keep_audio=True, session=session):  # what is typed stays, and it is in History
-                    self.notify(AX_DEAD + " — the dictation ended, the text is in History")
+                self.cancel(keep_audio=True, session=session,  # what is typed stays (in History, if on)
+                            why=lambda kept: AX_DEAD + " — the dictation ended" + (", the text is in History" if kept else ""))
                 return
             with self.lock:
                 if session != self.session or not self.recorder.active:
@@ -902,11 +1215,12 @@ class App:
                         name = self.recorder.switch()
                         osd.pill_mic(name)
                         log.warning(f"microphone {why}: carrying on with {name}")
-                        self.notify(f"Microphone {why} — switched to {name}")
+                        self.notify(f"Microphone {why} — switched to {name}", at_stop=False)  # (the pill's
+                        # microphone label shows it too: about now, not the stop's notice)
                     except Exception as e:
                         log.exception("microphone switch failed: stopping the dictation")
+                        self._say_at_stop(f"Microphone {why} and no other input — dictation stopped")
                         self._stop()  # what was recorded is finished as usual
-                        self.notify(f"Microphone {why} and no other input — dictation stopped ({e})")
                         return
                 elif not ok and not warned:
                     warned = True
@@ -924,17 +1238,46 @@ class App:
         """The Mac is going to sleep or the screen locked (host: WAUDIO_DO sleep / locked): end
         a recording now — what is typed stays, nothing more is pasted later into whatever is in
         front after wake. The shortcut does nothing until wake / unlock."""
-        self.locked, self.recheck_lock = True, False
-        self.reader.stop()
-        recording = self.recorder.active
-        if self.live:
-            self.live.remembered = True  # cancel() below keeps it, not the worker
-        for s in list(self.running):  # stopped ones still correcting: no more typing either
-            s.cancel()
+        with self.sleep_lock:  # first, all at once: the shortcut does nothing from now on, a start whose microphone
+            self.locked, self.recheck_lock = True, False  # is opening gives up, a stop reading them sees neither or
+            self.sleeps += 1  # both (none pastes after wake) — and what is recording or closing its microphone right
+            stopping = self.stopping  # now is read in the same step a stop's close is marked done in (_stop): one or
+            active = self.recorder.active and not self.recording_voice  # the other came first, never both, never
+            live = self.live if active else stopping[1] if stopping else None  # neither (a voice sample: no dictation)
+            number = self.recording_no  # (the dictation recording now: read here, not after the wait below)
+        recording = active or stopping is not None  # (a stop from now on is the race below, never a lost one)
+        finishing = [s for s in self.running if not s.cancelled]  # sleep and lock both come: once is enough
+        for s in finishing:  # all at once, the recording one too: no more typing (its recording is kept by
+            s.slept = True   # whichever of cancel(), _stop, the worker or the lines below has it first — History
+            s.cancel()       # marks it: sleep ended it)
+        self.reader.stop()  # (reading aloud ends at once, not after a paste under way)
+        with self.paste_lock:  # a queued paste checks the flags and pastes under it: one under way ends here, none
+            pass               # starts after
+        if any(s.dictation == self.session for s in finishing) and not recording:  # the newest one's work ends here,
+            osd.hud("ended")  # silently: its pill goes, or a notice shown at its stop stays its time
         if recording:
             log.info("sleep or screen lock: cancelling the dictation")
-            self.cancel(keep_audio=True)
-            self.notify("Stopped: the Mac slept or locked — the recording is in History")
+            stopped = stopping[0] if stopping and not active else number  # (a start sleep aborts as its
+            # microphone opens has a number of its own, never an older silent one's)
+            try:
+                ended = self.cancel(keep_audio=True, slept=True)  # no notice: History marks what it kept
+            except Exception:  # its microphone failed to close: cancel left nothing behind
+                log.exception("closing the microphone failed")
+                return
+            if live is None and self.live_of[0] == stopped:  # read as it started, before its live session was made
+                live = self.live_of[1]
+            if not ended and live is not None:  # a stop took the lock first: it handed the session its recording
+                with self.lock:                 # (an Esc that came first did not: it kept it itself)
+                    if live.final_audio is not None:
+                        done = getattr(live, "remembered", False)  # the worker kept it first, already: its outcome
+                        self._keep(live, live.final_audio, FAILED_TEXT if getattr(live, "broke", False)  # stands
+                                   else UNTRANSCRIBED)
+                        if not done:
+                            self._mark_slept(live)
+                        ended = True
+                if ended:
+                    osd.hud("ended")  # its work ends here
+            # (a queued "When you stop" dictation: its transcription marks it; a silent one kept nothing)
 
     def on_wake(self):
         """Back from sleep or unlocked: the keyboard hook often dies across sleep, so make a new one.
@@ -944,7 +1287,7 @@ class App:
         self.start_keyboard()
         if not self.locked and ax_dead():
             log.warning("accessibility doesn't work after wake / unlock")
-            self.notify(AX_DEAD)
+            self.notify(AX_DEAD, of=NO_DICTATION)
 
     def _time_warn(self, session, warn):
         if session == self.session and self.recorder.active:
@@ -956,31 +1299,119 @@ class App:
             log.info("recording reached max_seconds, stopping")
             s = int(self.cfg["audio"]["max_seconds"])
             limit = f"{s // 60}-minute" if s % 60 == 0 else f"{s}-second"
+            self._say_at_stop(f"Stopped at the {limit} recording limit (Settings → Shortcut)")
             self.stop()
-            self.notify(f"Stopped at the {limit} recording limit (Settings → Shortcut)")
+
+    def _say_at_stop(self, text):
+        """Why the recording is being stopped (the limit, no microphone left): shown, read out and kept in the
+        menu as it stops, as a message given while it recorded is — an empty result then adds nothing."""
+        log.info(f"notice: {text}")
+        with self.note_lock:
+            if not self.unread_stays:  # a typing failure stays the stop's message (and the menu's)
+                self.unread = text
+                self.notice = (text, time.monotonic())
 
     def _stop(self):
-        audio = self.recorder.stop()
-        live, self.live = self.live, None
-        if live:  # at once: a key pressed from now on is placed after all of this audio
-            # the pill first: a short dictation is done as soon as it stops, and its "done" must come last
-            osd.hud("loading" if not self.engine.loaded else "transcribing")
-            live.stop(audio)  # the live session finishes (and corrects) on the worker
-        self._unmute_others()
+        with self.sleep_lock:  # both read at once (a sleep between two reads would hand it the new count)
+            sleeps = -1 if self.locked else self.sleeps  # before the microphone closes (it can take a while): a sleep
+            # meanwhile counts; a stop during sleep itself (before its cancel) never pastes
+        if sleeps == -1 and self.live:  # …nor types: its live session is cut off here (the worker keeps its recording)
+            self.live.cancel()
+        self.stopping = (self.session, self.live)  # a sleep while the microphone closes is still this one's to say
+        try:
+            audio = self.recorder.stop()
+            with self.sleep_lock:  # closed, in one step with whether sleep began first (on_sleep reads the mark in
+                self.stopping = None  # its own step): after this, a sleep finds it stopped (its own outcome stands)
+                cut = sleeps == -1 or self.locked or self.sleeps != sleeps
+        except BaseException:
+            with self.sleep_lock:  # (as a close that worked: marked done in one step with its sleep check)
+                self.stopping = None
+                cut = sleeps == -1 or self.locked or self.sleeps != sleeps
+            self._close_failed(slept=cut)  # (a sleep that saw it closing set its flags first: it is always seen here)
+            # (it never closed: no stop under way for a later sleep to find, no recording collecting messages for a
+            raise  # stop that won't come, no session left typing)
+        live = self.live  # (cleared below, with its messages taken: a failure of its pass is either this stop's
+        self._unmute_others()  # own reason, or told on its own after it — never in between)
         self._sound("stop")
+        seconds = len(audio) / SAMPLE_RATE
+        silent = not live and self._silent(audio)
+        with self.note_lock:  # its own reason given while it recorded (its microphone closing too) is taken and its
+            self.live = None  # notice shown at once: a message from now on comes after it
+            own = self._take_notes()
+            if live and live in self.running and not getattr(live, "failed", False) and not live.cancelled:  # at once: a key pressed from now on is placed after all of this audio
+                # the pill first: a short dictation is done as soon as it stops, and its "done" must come last
+                osd.hud("loading" if not self.engine.loaded else "transcribing")
+                live.working = True  # it drew its work: a sleep that cuts it off from here on ends that (_run_live)
+                if own:
+                    live.told = True  # before it can finish: an empty result adds nothing over the message below
+                self.working.add(self.session)
+                live.stop(audio)  # the live session finishes (and corrects) on the worker
+            elif live:  # it failed while you spoke (its message follows), or sleep cut it off: nothing more from it
+                live.final_audio = audio  # its recording, for History
+                osd.hud("hide")
+            shown = own and not getattr(live, "concluded", False) and not cut  # (sleep cut it: no notice, nobody
+            if shown:  # sees the screen) said while you spoke: now a notice, read out (the microphone is off);
+                osd.hud("notice", own)  # unless the session already told its outcome (that stands)
+                self.notice = (own, time.monotonic())  # the menu keeps it 30 s from now, as the pill shows it
+            elif silent and cut:
+                osd.hud("hide")  # (nothing heard, nothing kept: the pill just goes)
+            elif silent and not own:  # nothing heard, no reason of its own: said now
+                self._caught_nothing(of=self.session)
+        if shown:
+            self.refresh()
+        if live and getattr(live, "broke", False):  # it failed before this stop: its recording is kept here
+            self._keep(live, audio, FAILED_TEXT)
         if live:
             return
-        seconds = len(audio) / SAMPLE_RATE
-        if seconds < MIN_SECONDS or not audio.size or float(np.abs(audio).max()) < SILENT_PEAK \
-                or not self._has_speech(audio):
+        if silent:
             log.info(f"ignored recording: {seconds:.1f}s, too short or no speech"
                      + (f"; {self._levels(audio)}" if audio.size else ""))
-            osd.hud("hide")
-            self.notify("Didn't catch anything")
-            return
+            return  # (said above: "Didn't catch anything", or the message shown as you stopped says why)
         osd.hud("loading" if not self.engine.loaded else "transcribing")
+        self.working.add(self.session)
         self.pending += 1  # under self.lock
-        self.jobs.put(("transcribe", (audio, self.focus_lost, self.field, self.target_app, self.dictation_language)))
+        self.jobs.put(("transcribe", (audio, self.focus_lost, self.field, self.target_app, self.dictation_language,
+                                      self.session, bool(own), sleeps, cut)))  # told: see _transcribe
+
+    def _silent(self, audio):
+        """Too short, too quiet or no speech: never transcribed (nor kept when its transcription failed)."""
+        return (len(audio) / SAMPLE_RATE < MIN_SECONDS or not audio.size or float(np.abs(audio).max()) < SILENT_PEAK
+                or not self._has_speech(audio))
+
+    def _caught_nothing(self, ends=None, of=None):
+        """A recording held no words: "Didn't catch anything"."""
+        self.notify(NOTHING, ends=ends, of=of)
+
+    def _keep(self, session, audio, note=FAILED_TEXT):
+        """A live dictation that failed (note: FAILED_TEXT), or that sleep or lock cut off (UNTRANSCRIBED): History
+        keeps what it typed so far, or the note, with its recording, so Transcribe again can still make it text.
+        The caller holds self.lock: whoever comes first keeps it (once); a failure that comes after only adds its
+        note to that entry. -> History on disk has it."""
+        if getattr(session, "remembered", False):
+            if note == FAILED_TEXT:
+                self._note_failed(session)
+            return getattr(session, "saved", False)
+        text = session.text.strip()
+        if not text and (audio is None or self._silent(audio)):
+            return False  # nothing said (a tap of the key): nothing to keep (yet: a recording may still come)
+        session.remembered = True
+        session.saved, session.entry = self._remember(f"{text} {note}" if text and note == FAILED_TEXT else text or note,
+                                                      audio, session.language, session.target)
+        return session.saved
+
+    def _note_failed(self, session):
+        """A dictation already in History failed after it was kept (cancelled or cut off while a pass was running):
+        its entry says so too (caller holds self.lock)."""
+        e = getattr(session, "entry", None)
+        if e is None or e["text"].endswith(FAILED_TEXT):
+            return
+        e["text"] = FAILED_TEXT if e["text"] == UNTRANSCRIBED else f"{e['text'].rstrip()} {FAILED_TEXT}"
+        if e.get("id"):
+            try:
+                self.store.update(e["id"], e["text"])
+            except Exception:
+                log.exception("updating the history failed")
+        self.store.touch()
 
     def speech_gate(self):
         """(quietest speech in dBFS, least seconds of speech): quieter or less is never transcribed, so
@@ -1022,8 +1453,10 @@ class App:
                     self.engine.load()
                     log.info(f"model loaded in {time.time() - t:.1f}s: {self.cfg['engine']['model']}")
                 elif kind == "unload":
-                    self.engine.unload()
-                    log.info("model unloaded")
+                    minutes = self.cfg["engine"].get("unload_after_minutes", 0)
+                    if arg != "idle" or not minutes or time.monotonic() - self.last_used > minutes * 60:
+                        self.engine.unload()  # the owner's unload always; the idle one only if still idle (the
+                        log.info("model unloaded")  # hub's calls count as use)
                 elif kind == "transcribe":
                     self._transcribe(arg)
                 elif kind == "live":
@@ -1078,8 +1511,17 @@ class App:
                 log.exception(f"{kind} failed")
                 self.error = f"{kind}: {e}"
                 self._sound("error")
-                if kind in ("transcribe", "live"):
-                    osd.hud("hide")
+                with self.note_lock:  # decided and said in one step: a stop takes its messages before or after
+                    if kind == "live":
+                        arg.failed = True  # a stop from now on doesn't wait for it
+                        arg.concluded = self.live is not arg  # failed after its stop: that message stands (while
+                        # recording it goes to the hint row and is shown as you stop)
+                    if kind in ("transcribe", "live", "again") and not getattr(arg, "cancelled", False):  # Esc, sleep: quiet
+                        self.notify("Transcribing failed — Settings → Troubleshoot",
+                                    ends=arg[5] if kind == "transcribe" else getattr(arg, "dictation", None),
+                                    of=NO_DICTATION if kind == "again" else None)
+                        if kind == "live" and self.live is arg:  # while you speak: nothing more is typed, and the
+                            self.unread_stays = True        # stop says so, whatever message comes after
             finally:
                 self.loading = False
                 if kind == "live":
@@ -1090,15 +1532,26 @@ class App:
                     if arg in self.running:
                         self.running.remove(arg)
                 if kind in ("transcribe", "live", "again"):
-                    with self.lock:
+                    with self.lock:  # (a failed start reads `working` under it)
                         self.pending -= 1
+                        if kind != "again":
+                            self.working.discard(arg[5] if kind == "transcribe" else getattr(arg, "dictation", None))
                 self.refresh()
 
     def _run_live(self, session):
         self.last_used = time.monotonic()
-        if not self.engine.loaded and not session.cancelled:
-            self.engine.load()  # first dictation: the live words start once it is in
-        text = session.run()
+        try:
+            if not self.engine.loaded and not session.cancelled:
+                self.engine.load()  # first dictation: the live words start once it is in
+            text = session.run()
+        except Exception:  # the model failed to load or to transcribe
+            with self.lock:  # one of this, _stop, cancel() and on_sleep keeps its recording, the first; the others
+                session.broke = True  # see the failure: a later keep says so, an earlier one gets the note
+                if session.final_audio is not None or getattr(session, "remembered", False):  # stopped, or kept
+                    self._keep(session, session.final_audio)                     # already; else _stop keeps it
+            if session.cancelled and getattr(session, "working", False) and self._newest(session.dictation):
+                osd.hud("ended")  # cut off (sleep) after its stop drew "transcribing", then failed: over all the same
+            raise
         heard = getattr(session, "final_audio", None)
         log.info(f"live: {session.commit_at / SAMPLE_RATE:.1f}s audio -> {len(text)} chars, "
                  f"finished {time.time() - session.stopped_at:.2f}s after stop, sentences {getattr(session, 'sentences', 0)}"
@@ -1107,64 +1560,112 @@ class App:
                  + (", cancelled" if session.cancelled else "")
                  + (f"; keys {' '.join(session.keys)}" if getattr(session, "keys", None) else "")
                  + (f"; {self._levels(heard)}" if heard is not None and len(heard) else ""))
-        if session.cancelled:  # Cancel / sleep / lock: nothing more is typed
-            if text and not getattr(session, "remembered", False):
-                self.remember(text, language=session.language, app=session.target)
-            if not self.recorder.active and len(self.running) <= 1:  # a newer dictation keeps its pill
-                osd.hud("hide")
+        def cut_off():  # Cancel / sleep / lock: nothing more is typed, nothing more is said
+            with self.lock:  # a stop under way (its microphone closing) hands it its recording first
+                if session.final_audio is not None:  # (still recording: cancel() or on_sleep keeps it, with it)
+                    self._keep(session, session.final_audio, UNTRANSCRIBED)
+                if getattr(session, "slept", False) or self.locked:  # sleep or lock cut it off: History marks it
+                    self._mark_slept(session)
+            if getattr(session, "working", False) and self._newest(session.dictation):  # its stop drew "transcribing"
+                # (sleep may have cut it off just before): over
+                osd.hud("ended")  # (a notice of why — slept, locked — stays its time)
+        stopped = lambda: session.cancelled or self.locked  # (sleep sets locked first, then cancels it)
+        if session.cancelled:
+            return cut_off()
+        if not text.strip():  # no words (a Return you pressed is none)
+            with self.paste_lock:  # said under it: a sleep (which waits for it) cuts it off before, or after
+                if stopped():
+                    return cut_off()
+                if getattr(session, "told", False):  # the message shown as you stopped says why (silent microphone…)
+                    if self._newest(session.dictation):
+                        osd.hud("ended")
+                else:
+                    session.concluded = True
+                    self._caught_nothing(ends=session.dictation)
             return
-        if not text:
-            osd.hud("hide")
-            self.notify("Didn't catch anything")
-            return
-        self.remember(text, session.final_audio, session.language, session.target)
-        if session.frozen:
-            osd.hud("hide")
-            self.notify(f"Stopped typing: {session.frozen} — the text is in History")
-            return
-        if joiner(text) and not session.cancelled and session.rebase_at is None \
-                and session.out.focused_app() == session.target:  # not after a key of yours
-            session.output.type_text(joiner(text))  # so the next dictation doesn't run on
-        osd.hud("done", text)
+        with self.lock:  # once: sleep may have kept it as it cut it off (stop first), with less of it
+            if getattr(session, "remembered", False):
+                e = getattr(session, "entry", None)
+                if e is not None and e["text"] != text.strip():
+                    e["text"] = text.strip()
+                    if e.get("id"):
+                        try:
+                            self.store.update(e["id"], e["text"])
+                        except Exception:
+                            log.exception("updating the history failed")
+            else:
+                session.remembered = True
+                session.saved, session.entry = self._remember(text, session.final_audio, session.language, session.target)
+        with self.paste_lock:  # its outcome and the space checked and given at once: a sleep (which waits for it) cuts
+            if stopped():      # it off before — kept, said nothing more — or comes after
+                return cut_off()
+            if session.frozen:
+                session.concluded = True
+                self.notify(f"Stopped typing: {session.frozen} — the text is in History", ends=session.dictation)
+                return
+            if joiner(text) and session.rebase_at is None \
+                    and session.out.focused_app() == session.target:  # not after a key of yours
+                session.output.type_text(joiner(text))  # so the next dictation doesn't run on
+            self._pill_done(session.dictation, "done", text)
 
     def _transcribe(self, job):
-        audio, focus_lost, field, target, language = job
+        audio, focus_lost, field, target, language, dictation, told, sleeps, cut = job
         self.last_used = time.monotonic()
-        if not self.engine.loaded:
-            self.engine.load()  # the indicator already says "Loading model…"
-        osd.hud("transcribing")
-        r = self.engine.transcribe(audio, language=language, strict=language is not None)
+        try:
+            if not self.engine.loaded:
+                self.engine.load()  # the indicator already says "Loading model…"
+            if self._newest(dictation):  # a newer dictation keeps its pill
+                osd.hud("transcribing")
+            r = self.engine.transcribe(audio, language=language, strict=language is not None)
+        except Exception:  # the model failed to load or to transcribe
+            self.remember(FAILED_TEXT, audio, language, app=target)  # kept: Transcribe again can still make it text
+            raise
         log.info(f"{r.audio_s}s audio -> {len(r.text)} chars in {r.secs}s, language {r.language}"
                  + (", repeat loop cut" if r.cut else "") + (", ran to the token budget" if r.capped else "")
                  + f"; {self._levels(audio)}")
         if r.capped:
-            self.notify(CAPPED)  # a message of the paste below (not pasted, copied…) says more and replaces it
+            self.notify(CAPPED, of=dictation)  # a message of the paste below (not pasted, copied…) says more and replaces it
+        slept = lambda: self.locked or self.sleeps != sleeps  # the Mac slept or locked since its stop (even if unlocked)
         if not r.text:
-            osd.hud("hide")
-            self.notify("Didn't catch anything")
+            if cut or told or slept():  # sleep began since it recorded (nothing heard, nothing kept: no notice, nobody
+                # sees the screen), or the message shown as you stopped says why (the microphone…): nothing over it
+                if self._newest(dictation):
+                    osd.hud("ended")
+            else:
+                self._caught_nothing(ends=dictation)
             return
         text = r.text + (" " if r.text[-1].isascii() else "")  # English runs on; not after 。，
-        self.remember(r.text, audio, r.language, app=target)
-        if focus_lost or osd.focused_app() != target:  # don't paste into another place
-            osd.hud("hide")
-            self.notify("Not pasted: you moved to another app or field — the text is in History")
+        entry = self._remember(r.text, audio, r.language, app=target)[1]
+
+        def not_pasted():  # no notice (nobody sees the screen): History marks it, the menu counts it
+            self._mark_slept(entry=entry)
+            if self._newest(dictation):
+                osd.hud("ended")
+        if slept():
+            return not_pasted()
+        moved = focus_lost or osd.focused_app() != target  # don't paste into another place
+        nobox = not moved and (field == "none" or osd.focused_field() in ("none", "secure"))
+        dead = not moved and not nobox and ax_dead()  # it died while you spoke: pasting would vanish
+        with self.paste_lock:  # sleep checked last (after what is in front: locking may bring the login window — no
+            if slept():        # move of yours), then done at once: a sleep or lock waits for it, never between
+                said = None
+            elif moved:
+                said = "Not pasted: you moved to another app or field — the text is in History"
+            elif nobox:
+                osd.copy_text(r.text)
+                said = "No text box in front — copied instead, press ⌘V to paste"
+            elif dead:
+                osd.copy_text(r.text)
+                said = AX_DEAD + " — copied instead, the text is in History"
+            else:
+                osd.paste(text)
+                said = ""
+        if said is None:
+            return not_pasted()
+        if said:
+            self.notify(said, ends=dictation)
             return
-        if self.locked:  # the Mac slept or locked meanwhile
-            osd.hud("hide")
-            self.notify("Not pasted: the Mac slept or locked — the text is in History")
-            return
-        if field == "none" or osd.focused_field() in ("none", "secure"):
-            osd.hud("hide")
-            osd.copy_text(r.text)
-            self.notify("No text box in front — copied instead, press ⌘V to paste")
-            return
-        if ax_dead():  # it died while you spoke: pasting would vanish
-            osd.hud("hide")
-            osd.copy_text(r.text)
-            self.notify(AX_DEAD + " — copied instead, the text is in History")
-            return
-        osd.paste(text)
-        osd.hud("done", r.text)
+        self._pill_done(dictation, "done", r.text)
 
     def again(self, entry):
         """Settings → History → Transcribe again: the kept recording in one pass; the result goes to the
@@ -1179,10 +1680,27 @@ class App:
         kept on disk (keep_audio) count as well: History.list marks those itself."""
         return {e["id"] for e in list(self.history) if e.get("id") and e.get("audio") is not None}
 
+    def memory_entries(self):
+        """Recent dictations History on disk doesn't have (History off, a failed write) whose recording is still
+        kept here — the newest 3, until a restart: Settings → History lists them first, to copy or transcribe again.
+        Newest first, as History.list's entries ("mem": true; their id is the recent list's m1, m2…)."""
+        rows = []
+        for e in reversed(list(self.history)):
+            audio = e.get("audio")  # read once: a newer dictation may let it go meanwhile (_remember)
+            if e.get("mem") and audio is not None and e["text"]:
+                rows.append({"id": e["mem"], "t": e.get("t", time.time()), "text": e["text"], "lang": e.get("lang"),
+                             "app": None, "secs": round(len(audio) / SAMPLE_RATE, 1), "audio": False, "again": True,
+                             "mem": True, **({"note": e["note"]} if e.get("note") else {})})
+        return rows
+
+    def memory_entry(self, entry_id):
+        return next((e for e in list(self.history) if entry_id and e.get("mem") == entry_id), None)
+
     def recording_entry(self, entry_id):
         """The entry to transcribe again: from the recent list (memory), else its recording on disk.
         None when neither has it."""
-        entry = next((e for e in list(self.history) if e.get("id") == entry_id and e.get("audio") is not None), None)
+        entry = next((e for e in list(self.history) if entry_id in (e.get("id"), e.get("mem"))
+                      and e.get("audio") is not None), None)
         if entry is None:
             audio = self.store.recording(entry_id)
             if audio is not None:
@@ -1191,20 +1709,22 @@ class App:
 
     def _transcribe_again(self, entry):
         if entry.get("audio") is None:
-            return self.notify("That recording is no longer kept — only the newest 3 are, unless Keep recordings is on")
+            return self.notify("That recording is no longer kept — only the newest 3 are, unless Keep recordings is on",
+                               of=NO_DICTATION)
         r = self.engine.transcribe(entry["audio"])
         log.info(f"transcribed again: {r.audio_s}s audio -> {len(r.text)} chars")
         if not r.text:
-            return self.notify("Transcribed again: nothing heard")
+            return self.notify("Transcribed again: nothing heard", of=NO_DICTATION)
         entry["text"] = r.text
         if entry.get("id"):
             self.store.update(entry["id"], r.text)
+        self.store.touch()  # the History page redraws (an in-memory "Not saved" row has no disk change)
         osd.copy_text(r.text)
-        self.notify("Transcribed again — copied, press ⌘V to paste")
+        self.notify("Transcribed again — copied, press ⌘V to paste", of=NO_DICTATION)
 
     def copy(self, text):
         osd.copy_text(text)
-        self.notify("Copied — press ⌘V to paste")
+        self.notify("Copied — press ⌘V to paste", of=NO_DICTATION)
 
     def housekeeping(self):
         """Every second: notice newly granted permissions; every IDLE_CHECK_S seconds: idle unload."""
@@ -1237,12 +1757,15 @@ class App:
             self.check_permissions()
             if tick % IDLE_CHECK_S == 0:
                 self.reader.unload_if_idle()
+                minutes = self.cfg["engine"].get("unload_after_minutes", 0)
+                if minutes and self._hub_pages() is not None:
+                    self._hub_pages().unload_ocr(minutes * 60)  # the page reader a hub call started
             if tick % 3600 == 5:  # soon after start, then hourly
                 self.prune_history()
             minutes = self.cfg["engine"].get("unload_after_minutes", 0)
             if tick % IDLE_CHECK_S == 0 and minutes and self.engine.loaded and not self.pending \
                     and not self.recorder.active and time.monotonic() - self.last_used > minutes * 60:
-                self.jobs.put(("unload", None))
+                self.jobs.put(("unload", "idle"))
 
     # ---------- settings ----------
     def pill_spot(self, *words):
@@ -1266,6 +1789,7 @@ class App:
 
     # ---------- settings ----------
     def set_option(self, section, key, value):
+        same = self.cfg.get(section, {}).get(key) == value
         self.cfg[section][key] = value
         config.set_value(section, key, value)
         log.info(f"setting [{section}] {key} = {value!r}")
@@ -1283,7 +1807,40 @@ class App:
                 self.place_pill(False)  # the pill switched off, or no longer at a fixed spot
         if (section, key) == ("engine", "model") and self.engine.loaded:
             self.jobs.put(("load", None))  # engine.load swaps to the new model
+        if section == "hub" and not same:
+            self.restart_hub()  # its routes, backends and port as saved now
+        if section == "plugins" and not same:
+            if key == "dirs" or self.plugins is None:
+                self.restart_plugins()  # other folders: other plugins
+            else:  # quiet hours, a cap, always-allow, idle stop: the running host takes them (its jobs go on)
+                from .plugins.host import Policy
+                self.plugins.policy = Policy.from_table(self.cfg.get("plugins"))
         self.refresh()
+
+    def restart_hub(self):
+        """The hub again, from [hub] as it is now: Waudio's own dictation and read-aloud back on this Mac's models
+        first (the new hub routes them again). The plugin host is pointed at the new hub (its plugins' runs and
+        tokens go on: the callers file is the same); only a new port, or a hub now off, starts the plugin host again."""
+        with self.settings_lock:
+            old_port = self.hub.port if self.hub is not None else None
+            if self.hub is not None:
+                self.hub.close()
+            self.engine.via = None
+            local = getattr(self.reader.engine, "local", None)
+            if local is not None:
+                self.reader.engine = local
+            self.hub = hub_app.start(self, before=self.hub)
+            if self.plugins is not None and self.hub is not None and self.hub.port == old_port:
+                self.plugins.repoint(self.hub)
+            else:
+                self.restart_plugins()
+
+    def restart_plugins(self):
+        """The plugin host again, from [plugins] as it is now (its plugins start again on their next use)."""
+        with self.settings_lock:
+            if self.plugins is not None:
+                self.plugins.close()
+            self.plugins = plugin_app.start(self)
 
     def start_keyboard(self):
         with self.keyboard_lock:  # called from several threads (wake + unlock arrive together)
@@ -1514,6 +2071,9 @@ class App:
         os.execv(sys.executable, [sys.executable, "-m", "waudio"])
 
     def quit(self):
+        if self._quitting:  # the menu's Quit and the host's closed pipe may both come
+            return
+        self._quitting = True
         log.info("quit")
         self.harness.stop()
         self.reader.close()
@@ -1523,7 +2083,15 @@ class App:
         self.jobs.put(None)
         self.server.stop()
         self.api_socket.close()
+        self.links.close()
+        if self.plugins is not None:
+            self.plugins.close()
+        if self.hub is not None:
+            self.hub.close()
         self.icon.stop()
+        if not self.icon_running.is_set():  # pystray isn't running yet (the host went in that gap): stop() did nothing
+            log.info("quit before the menu-bar icon ran: ending the process")
+            os._exit(0)
 
     def model_memory(self):
         """{"asr", "tts"}: the resident memory (GB) of each loaded model's worker process, None when
@@ -1538,17 +2106,26 @@ class App:
             except Exception:
                 return None
         return {"asr": gb(getattr(self.engine, "runner", None)) if self.engine.loaded else None,
-                "tts": gb(self.reader.engine) if self.reader.loaded else None}
+                "tts": gb(self.reader.engine) if self.reader.resident else None}
+
+    def _hub_pages(self):
+        """This Mac's models as the hub uses them (its page reader lives there), or None without a hub."""
+        hub = getattr(self, "hub", None)
+        adapter = getattr(hub, "adapter", None)
+        return adapter if hasattr(adapter, "unload_ocr") else None
 
     def unload_all(self):
         """Every loaded model goes (dictation and voice; a reading stops first): their workers end and
         give the memory back. Each loads again on first use."""
         if self.reader.active:
-            self.reader.stop()
-        if self.reader.loaded:
+            self.reader.stop(keep=False)  # (its speaker closes as it ends, not kept on)
+        if self.reader.resident:
             self.reader.unload()
+        sound.release_kept()  # the speaker kept on after a reading goes too
         if self.engine.loaded:
             self.jobs.put(("unload", None))
+        if self._hub_pages() is not None:
+            self._hub_pages().unload_ocr()
         log.info("all models unloaded (menu)")
 
     def unload_label(self):
@@ -1566,7 +2143,12 @@ class App:
               action(self.open_settings, "troubleshoot"), enabled=wrong),
             M(lambda item: "■ Stop dictation" if self.recorder.active else "● Start dictation",
               action(self.toggle), default=True),
-            M("✕ Cancel — type nothing more", action(self.cancel), visible=lambda item: self.recorder.active),
+            M(lambda item: f"⚠ {self.slept_count} dictation{'' if self.slept_count == 1 else 's'} cut off by sleep "
+              "— History…", action(self.open_settings, "history"),
+              visible=lambda item: self.slept_count > 0),
+            M("✕ Cancel — type nothing more",  # keep_audio: in History, as Esc — saved off the menu's thread, as Esc
+              action(lambda: threading.Thread(target=self.cancel, kwargs={"keep_audio": True}, daemon=True).start()),
+              visible=lambda item: self.recorder.active),
             S,
             M(lambda item: f"▶ Go on reading ({self.read_label()})" if self.reader.paused
               else f"⏸ Pause reading ({self.read_label()})",
@@ -1578,7 +2160,8 @@ class App:
             S,
             M("Settings…", action(self.open_settings)),
             M(lambda item: self.unload_label(), action(self.unload_all),
-              visible=lambda item: self.engine.loaded or self.reader.loaded),
+              visible=lambda item: self.engine.loaded or self.reader.resident
+              or bool(self._hub_pages() and self._hub_pages().ocr_loaded)),
             S,
             M(f"Restart (v{__version__})", action(self.restart)),
             M(f"Quit {NAME}", action(self.quit)),
@@ -1600,12 +2183,15 @@ class App:
             self.api_socket.start()
         except OSError as e:
             log.warning(f"API socket unavailable ({e}); other programs and the browser can't reach {NAME}")
+        self.hub = hub_app.start(self)  # also puts Waudio's own dictation and read-aloud on its routes
+        self.plugins = plugin_app.start(self)
         if HOSTED:
             osd.say(f"WAUDIO_URL={self.server.url()}")  # host re-points an open window
             osd.HOST_COMMANDS["open_settings"] = self.open_settings   # app opened again while running
             osd.HOST_COMMANDS.update(sleep=self.on_sleep, locked=self.on_sleep,
                                      wake=self.on_wake, unlocked=self.on_wake,
-                                     read=self.read_text, stop_reading=self.reader.stop)
+                                     read=self.read_text, stop_reading=self.reader.stop,
+                                     host_gone=lambda: osd.run_on_main(self.quit))  # the app's pipe closed: quit like the menu's Quit, on the main thread
             osd.HOST_COMMANDS_READY.set()  # a Service sent before this now runs
             self.send_pill_style()
         if (pane := self.opening_pane()):

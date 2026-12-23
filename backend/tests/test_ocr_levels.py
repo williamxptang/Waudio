@@ -9,6 +9,7 @@ the others say why, the default is Low, and nothing loads mlx-vlm. The "hide mod
 
   python3 backend/tests/test_ocr_levels.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import json, struct, sys, tempfile, tomllib
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -31,7 +32,8 @@ def reader(folder, model_type, fmt="mlx", bits=4):
     (folder / "config.json").write_text(json.dumps({"model_type": model_type, **({"quantization": {"bits": bits}} if bits else {})}))
     head = json.dumps({"__metadata__": {"format": fmt}} if fmt else {"w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}).encode()
     with open(folder / "model.safetensors", "wb") as f:
-        f.write(struct.pack("<Q", len(head)) + head + b"\0" * 11_000_000)
+        f.write(struct.pack("<Q", len(head)) + head)
+        f.truncate(f.tell() + 11_000_000)  # zeros the disk never writes (a sparse file)
 
 
 def onnx(folder, name):

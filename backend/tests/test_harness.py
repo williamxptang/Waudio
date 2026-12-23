@@ -9,6 +9,7 @@ continued with another setup refuses, and every result line says what made it.
 
   python3 backend/tests/test_harness.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import json, os, sys, tempfile
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -39,12 +40,12 @@ class FakeOcr:
         log("start ocr")
         self.info = {"setup": start["setup"]}
 
-    def read(self, args, arrays, ask):
+    def read(self, args, arrays, call):
         grey = int(arrays[0].mean())
         log(f"ocr {grey}")
         if grey == 20:
             os._exit(9)
-        ask("progress", {"block": 1, "of": 1})
+        call.emit("progress", {"block": 1, "of": 1})
         status = "timeout" if grey == 30 else "ok"
         said = {40: DOG, 50: "… — …"}.get(grey, SAID)
         return {"text": f"# {said}", "blocks": [{"label": "text", "kind": "text", "text": f"# {said}", "reader": "ocr"}],
@@ -58,7 +59,7 @@ class FakeTts:
         log(f"start tts {start['cfg']['voice']}")
         self.info = {"sample_rate": RATE, "is_breeze": False}
 
-    def speak(self, args, arrays, ask):
+    def speak(self, args, arrays, call):
         log(f"tts {args['text']}")
         if "dog" in args["text"]:
             raise ValueError("no voice for dogs")
@@ -72,7 +73,7 @@ class FakeAsr:
         log("start asr")
         self.info = {}
 
-    def transcribe(self, args, arrays, ask):
+    def transcribe(self, args, arrays, call):
         log(f"asr {len(arrays[0])}")
         return ["English", "the cat sat on the mat", "the cat sat on the mat"], []
 

@@ -6,6 +6,7 @@ new temporary folder, so your real Library is never touched.
 
   python3 backend/tests/test_migrate.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import os, plistlib, subprocess, sys, tempfile
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]

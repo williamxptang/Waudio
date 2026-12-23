@@ -4,8 +4,12 @@
 import Foundation
 
 enum APISocket {
-    /// Send `request` to the socket at `path`; the answer, or {"ok": false, "error": …} naming `app`.
-    static func ask(_ request: [String: Any], at path: String, app: String) -> [String: Any] {
+    /// seconds a command may take to answer, where it is more than the usual 10 (clients/python/waudio_client.py SLOW)
+    static let slow: [String: Int] = ["ocr": 180, "pdf": 240]
+
+    /// Send `request` to the socket at `path`; the answer, or {"ok": false, "error": …} naming `app`. `wait`: seconds
+    /// for an answer (a command in `slow` gets its own, if longer).
+    static func ask(_ request: [String: Any], at path: String, app: String, wait: Int = 10) -> [String: Any] {
         guard let body = try? JSONSerialization.data(withJSONObject: request) else { return ["ok": false, "error": "not a request"] }
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { return ["ok": false, "error": "\(app) isn't running"] }
@@ -19,7 +23,8 @@ enum APISocket {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
         }
         guard connected == 0 else { return ["ok": false, "error": "\(app) isn't running"] }
-        var timeout = timeval(tv_sec: 10, tv_usec: 0)  // busy past this: no answer
+        // busy past this: no answer (a picture to read may wait for a page reader to load: as SLOW in waudio_client.py)
+        var timeout = timeval(tv_sec: max(wait, (request["cmd"] as? String).flatMap { slow[$0] } ?? 0), tv_usec: 0)
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         var on: Int32 = 1  // the app may answer and hang up before all is sent (too much text): an error, not a crash
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))

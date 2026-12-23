@@ -1,7 +1,7 @@
 /* Voice, persona and mood cards with tag chips (Speech pane). Chip and tag tones:
    .chip / .tag pos·neg·wgt·neu·ref (--tag-* tokens); the raised cards use --shadow-card. */
 
-/* tags: one per fact (F, High Elf, British, Young, D·) */
+/* tags: one per fact (F, Tin Robot, British, Young, D·) */
 .tag.pos { background: var(--tag-pos-bg); color: var(--tag-pos-fg); }
 .tag.neg { background: var(--tag-neg-bg); color: var(--tag-neg-fg); }
 .tag.wgt { background: var(--tag-wgt-bg); color: var(--tag-wgt-fg); }

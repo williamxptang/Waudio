@@ -4,6 +4,7 @@ No model needed.
 
   python3 backend/tests/test_textfix.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import sys
 from pathlib import Path
 

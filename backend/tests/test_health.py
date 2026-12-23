@@ -2,10 +2,12 @@
 """One list of problems, coloured by what they mean: red = dictation can't work until you act, yellow
 = works but look at it, green = nothing listed. The status dot, its text, the dots beside the panes
 and the menu-bar icon all follow that list; activity (listening, transcribing, loading) is not a
-problem colour. Each check builds its own app on a config copy with a real (tiny) model folder.
+problem colour. The hub's and the plugins' problems (and a hub that is off) are in the same list, yellow, on
+the Hub or Plugins page. Each check builds its own app on a config copy with a real (tiny) model folder.
 
   python3 backend/tests/test_health.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import json, shutil, struct, sys, tempfile
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -106,6 +108,17 @@ def activity_is_not_a_problem_colour():
     assert {"blocked", "attention"} <= set(A.ICON) and A.ICON["listening"][0] != A.ICON["blocked"][0]
 
 
+def a_problem_shows_plainly_in_the_menu_bar():
+    """A problem never fades the icon: it is drawn as heavy as the all-well icon, all of it in the problem's colour
+    (orange, red), never in a grey the menu bar swallows."""
+    shape = lambda img: [px for px in img.getdata() if px[3] > 128]
+    well = len(shape(A.icon_image("idle")))
+    for state, colour in (("attention", (255, 149, 0)), ("blocked", (255, 59, 48))):
+        drawn = shape(A.icon_image(state))
+        assert len(drawn) >= well, (state, len(drawn), well)  # as heavy as all-well
+        assert all(px[:3] == colour for px in drawn), (state, {px[:3] for px in drawn})
+
+
 def a_crash_report_is_the_newest_of_the_model_worker_since_a_time():
     """macOS's own report of a model worker crash (platforms/macos.py): the newest one named after the
     worker's app, made after the time asked about; another app's, or an older one, is not it."""
@@ -147,7 +160,7 @@ def first_open_goes_to_the_first_red_pane():
     assert b.first_pane() is None                                   # yellow alone opens nothing
 
 
-def every_problem_points_at_a_pane_and_a_fix_the_page_runs():
+def every_problem_points_at_a_pane_and_a_remedy_the_page_runs():
     """The Troubleshoot pane runs each fix (troubleshoot.js) and the dots sit beside real panes."""
     import re
     js = Path(__file__).resolve().parents[2] / "frontend" / "js" / "panes"
@@ -181,6 +194,33 @@ def every_live_problem_outranks_an_old_check_result():
         assert not health.still_holds(dict(p, title="old run"), cfg), (name, p["id"])
 
 
+def the_hubs_and_plugins_problems_are_in_the_one_list():
+    from hub_kit import hub, stop_all
+    a = fine_app()
+    try:
+        a.hub = hub({}, keys={})
+        a.hub.router.check("wbridge")  # no Wbridge key saved: nothing to say, so the menu-bar icon stays as it is
+        assert health.problems(a) == [] and a.state != "attention", health.problems(a)
+        a.hub.attention.set("server-down", "The model server hasn't answered for 3 min", "Check the model server.")
+        a.hub.attention.set("plugin-examples.x", "Hello was turned off", "Look at its log.")
+        texts = {(p["pane"], p["level"], p["text"]) for p in health.problems(a)}
+        assert texts == {("hub", "yellow", "The model server hasn't answered for 3 min. Check the model server."),
+                         ("plugins", "yellow", "Hello was turned off. Look at its log.")}, texts
+        assert a.snapshot()["attention"] == {"hub": "yellow", "plugins": "yellow"} and a.state == "attention"
+        a.hub.attention.set("wbridge-refused", "Wbridge refused the hub's key", "")  # where its key is, unfolded
+        a.hub.attention.set("wbridge-down", "Wbridge isn't answering", "")
+        opens = {p["id"]: p["fix"]["arg"] for p in health.problems(a) if p["pane"] == "llm"}
+        assert opens == {"hub:wbridge-refused": "llm/settings/advanced", "hub:wbridge-down": "llm/overview"}, opens
+    finally:
+        stop_all()
+
+
+def a_hub_that_is_off_by_mistake_is_in_the_one_list():
+    a = fine_app()
+    a.hub, a.hub_problem = None, "The hub's settings have a mistake: port"
+    assert [(p["pane"], p["level"]) for p in health.problems(a)] == [("hub", "yellow")], health.problems(a)
+
+
 def the_menus_status_line_opens_the_troubleshooter_when_something_is_wrong():
     a = fine_app(); a.open_settings = lambda pane="": opened.append(pane); opened = []
     status = a.menu().items[0]
@@ -194,12 +234,15 @@ def the_menus_status_line_opens_the_troubleshooter_when_something_is_wrong():
 
 nothing_wrong_is_green()
 each_situation_gets_its_colour_and_pane()
-every_problem_points_at_a_pane_and_a_fix_the_page_runs()
+every_problem_points_at_a_pane_and_a_remedy_the_page_runs()
 the_menus_status_line_opens_the_troubleshooter_when_something_is_wrong()
 every_live_problem_outranks_an_old_check_result()
 red_comes_first_and_wins_the_pane()
 activity_is_not_a_problem_colour()
+a_problem_shows_plainly_in_the_menu_bar()
 first_open_goes_to_the_first_red_pane()
 a_crash_report_is_the_newest_of_the_model_worker_since_a_time()
 open_the_report_opens_that_report_and_nothing_else()
+the_hubs_and_plugins_problems_are_in_the_one_list()
+a_hub_that_is_off_by_mistake_is_in_the_one_list()
 print("health checks: ok")

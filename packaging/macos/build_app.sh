@@ -2,11 +2,25 @@
 # Build Waudio.app (default ~/Applications/Waudio.app) from Host.swift + Info.plist + the icon,
 # with the helpers (Contents/Helpers/Waudio Engine.app, the backend; Waudio Models.app, a model worker)
 # and Waudio for Safari (the browser/ extension, Contents/PlugIns/Waudio for Safari.appex) inside.
-# Re-run when Host.swift, the icon or the version changes, or the project / Python moves. Python and
-# frontend edits need no rebuild (menu bar → Restart). The build is deterministic, so rebuilding
-# the same inputs keeps the signature, and macOS keeps the permissions.
+# The app carries its own code: Contents/Resources/app/ holds VERSION, backend/waudio, frontend/, browser/,
+# config.example.toml and the two Chrome helper files, in the repo's own layout (so every
+# Path(__file__).parents[N] lookup in the code works unchanged), without __pycache__, .pyc, tests or tools/. The
+# host runs the engine from app/backend, so it needs no checkout, and nothing in the bundle is written at run
+# time (the host sends the bytecode to ~/Library/Caches/<name>/pycache). Settings live apart, in
+# ~/Library/Application Support/<name>/config.toml (the host sets WAUDIO_CONFIG).
+# Re-run when ANY code changes — Host.swift, Python, frontend, browser/, the icon or the version — or Python
+# moves: an edit in the checkout reaches the app only through a rebuild. Any code edit changes the bundle, so every
+# rebuild is a new signature: macOS keeps the permissions only for a stable signing identity (an Apple Development
+# certificate); with ad-hoc signing ("-") each rebuild asks again (the build prints a warning).
+# The default OUT also seeds ~/Library/Application Support/<name>/config.toml from the checkout's config.toml when
+# the app has none yet (never overwrites one; never for another OUT).
 #   PYTHON=/path/to/python OUT=/path/Waudio.app packaging/macos/build_app.sh
 #   packaging/macos/build_app.sh --entitlements    # only print what the app and engine are signed with
+#   WAUDIO_ASSEMBLED=<folder>  Waudio for Safari carries this folder (Waudio for Chrome with the owner's plugin parts
+#     assembled in: the one browsers.assembled_dir() names, <data root>/<NAME>/extension, e.g.
+#     "$HOME/Library/Application Support/$NAME/extension", or $WAUDIO_EXTENSION_DIR when set: the checks set it)
+#     instead of browser/. Unset (the default, and always for a
+#     build that must not depend on one Mac's plugins): browser/, the core. The Chrome copy in the app stays core.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 PROJECT=$(cd "$HERE/../.." && pwd)
@@ -48,9 +62,18 @@ ICON="$PROJECT/packaging/icon/AppIcon.icns"
 [ ! -e "$OUT" ] || trash "$OUT"  # an older build goes to the Trash, never deleted
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
 swiftc -O -o "$OUT/Contents/MacOS/$NAME" "$HERE/Host.swift"
-sed -e "s#__NAME__#$NAME#g" -e "s#__BUNDLE_ID__#$BUNDLE_ID#g" -e "s#__VERSION__#$VERSION#g" -e "s#__PYTHON__#$PYTHON#" -e "s#__PROJECT__#$PROJECT#" \
+sed -e "s#__NAME__#$NAME#g" -e "s#__BUNDLE_ID__#$BUNDLE_ID#g" -e "s#__VERSION__#$VERSION#g" -e "s#__PYTHON__#$PYTHON#" -e "s#__SOURCE__#$PROJECT#" \
     "$HERE/Info.plist" > "$OUT/Contents/Info.plist"
 cp "$ICON" "$OUT/Contents/Resources/AppIcon.icns"
+# The app's own code, in the repo's layout under Resources/app (see the header). Nothing compiled or test-only goes in.
+APP="$OUT/Contents/Resources/app"
+EXCLUDES=(--exclude __pycache__ --exclude '*.pyc' --exclude tests --exclude tools --exclude test-out --exclude _metadata --exclude .DS_Store)
+mkdir -p "$APP/backend" "$APP/clients/python" "$APP/packaging/chrome"
+cp "$PROJECT/VERSION" "$PROJECT/config.example.toml" "$APP/"
+rsync -a "${EXCLUDES[@]}" "$PROJECT/backend/waudio" "$APP/backend/"
+rsync -a "${EXCLUDES[@]}" "$PROJECT/frontend" "$PROJECT/browser" "$APP/"
+cp "$PROJECT/clients/python/waudio_client.py" "$APP/clients/python/"  # browsers.py copies these two for Chrome's helper
+cp "$PROJECT/packaging/chrome/waudio_native.py" "$APP/packaging/chrome/"
 # The helpers: Python's own app binary under the names "Waudio Engine" (the backend) and "Waudio
 # Models" (a model worker, started per loaded model: backend/waudio/worker), each in a small app of its
 # own, so Activity Monitor shows those names and the icon instead of "Python", and which one holds a
@@ -83,7 +106,12 @@ swiftc -O -module-name SafariExtension -parse-as-library -application-extension 
     -Xlinker -e -Xlinker _NSExtensionMain -o "$SAFARI/Contents/MacOS/$NAME for Safari" "$HERE/APISocket.swift" "$HERE/SafariExtension.swift"
 sed -e "s#__NAME__#$NAME#g" -e "s#__BUNDLE_ID__#$BUNDLE_ID#g" -e "s#__VERSION__#$VERSION#g" -e "s#__APP_GROUP__#$APP_GROUP#g" \
     "$HERE/SafariExtension-Info.plist" > "$SAFARI/Contents/Info.plist"
-rsync -a --exclude tools/ --exclude _metadata/ --exclude README.md "$PROJECT/browser/" "$SAFARI/Contents/Resources/"
+SAFARI_SRC="$PROJECT/browser"
+if [ -n "${WAUDIO_ASSEMBLED:-}" ]; then
+    [ -f "$WAUDIO_ASSEMBLED/manifest.json" ] || { echo "WAUDIO_ASSEMBLED=$WAUDIO_ASSEMBLED has no manifest.json" >&2; exit 1; }
+    SAFARI_SRC="${WAUDIO_ASSEMBLED%/}"
+fi
+rsync -a --exclude tools/ --exclude _metadata/ --exclude README.md "$SAFARI_SRC/" "$SAFARI/Contents/Resources/"
 # The same extension for Chrome and other Chromium browsers to load (Settings → Permissions →
 # Browsers → Set up shows this folder): it comes with the app, so a new user needs no checkout.
 rsync -a --exclude tools/ --exclude _metadata/ "$PROJECT/browser/" "$OUT/Contents/Resources/browser/"
@@ -102,8 +130,9 @@ PY
 SIGN_ID=${SIGN_ID:-$(security find-identity -v -p codesigning | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -1)}
 SIGN_ID=${SIGN_ID:--}
 echo "signing with: $SIGN_ID"
-ENTITLEMENTS=$(mktemp -t waudio-entitlements)
+ENTITLEMENTS=$(mktemp "${TMPDIR:-/tmp}/waudio-entitlements.XXXXXX")  # in TMPDIR: macOS's mktemp -t may not follow it
 trap 'for f in "$ENTITLEMENTS" "$ENTITLEMENTS.safari"; do [ ! -e "$f" ] || trash "$f"; done' EXIT  # also when signing fails
+[ "$SIGN_ID" != "-" ] || [ "$OUT" != "$HOME/Applications/$NAME.app" ] || echo "warning: signing ad-hoc: every rebuild changes the signature, so macOS asks for the permissions again (an Apple Development certificate keeps them)" >&2
 [ "$SIGN_ID" != "-" ] || echo "warning: no Apple Development certificate: the app group needs one — $NAME for Safari and the API socket won't work" >&2
 entitlements > "$ENTITLEMENTS"
 safari_entitlements > "$ENTITLEMENTS.safari"
@@ -114,7 +143,19 @@ codesign --force --sign "$SIGN_ID" --identifier "$BUNDLE_ID" --entitlements "$EN
 codesign --verify --strict --deep "$OUT"
 echo "built $OUT ($NAME v$VERSION, $BUNDLE_ID)"
 echo "  python:  $PYTHON (as $ENGINE)"
-echo "  project: $PROJECT"
+echo "  source:  $PROJECT (recorded in Info.plist for information; the app runs its own copy in Resources/app)"
 codesign -dvvv "$OUT" 2>&1 | grep -E "^(Identifier|CDHash)="
-# the installed app: the Chrome helper's copies follow this checkout (same extensions allowed)
+# the installed app: the Chrome helper's copies follow this build (same extensions allowed)
 [ "$OUT" != "$HOME/Applications/$NAME.app" ] || sh "$PROJECT/packaging/chrome/install.sh" --refresh
+# the installed app's settings: first build only (the host sets WAUDIO_CONFIG to this file), never over an existing one
+if [ "$OUT" = "$HOME/Applications/$NAME.app" ]; then
+    SETTINGS="$HOME/Library/Application Support/$NAME/config.toml"
+    if [ -e "$SETTINGS" ]; then
+        echo "settings: $SETTINGS kept as it is"
+    elif [ -f "$PROJECT/config.toml" ]; then
+        mkdir -p "$(dirname "$SETTINGS")" && cp -n "$PROJECT/config.toml" "$SETTINGS"
+        echo "settings: $SETTINGS made from $PROJECT/config.toml (the app had none)"
+    else
+        echo "settings: no $PROJECT/config.toml: the app starts from config.example.toml"
+    fi
+fi

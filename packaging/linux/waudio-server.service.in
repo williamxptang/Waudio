@@ -1,0 +1,38 @@
+# The model server, as the service waudio-server (plan 6, owner 2026-12-09/11; its earlier name: waudio-modelserver): the front
+# door ([server] listen, https with its own certificate) and every engine as its child. Filled
+# in (@USER@, @GROUP@, @APP@, @PY@ and the Conflicts line) and installed to /etc/systemd/system by install-release.sh, which
+# deploy-linux.sh runs; started at boot, restarted after a crash.
+# KillMode=mixed: a stop signals the server only, which stops its engines itself; whatever is left after
+# TimeoutStopSec is killed. MemoryMax=28G covers the server and all its engines together (26 GiB tested for
+# the LLM, its page cache included, plus ~2 GiB for the rest): the kernel takes back the service's own cache first and
+# kills only inside the service, so nothing outside it swaps. No swap at all for the service.
+[Unit]
+Description=model server for the hub on the owner's Mac: dictation, read-aloud, page reading and the LLM (https front door; engines on 127.0.0.1 only)
+After=network-online.target
+Wants=network-online.target
+RequiresMountsFor="@APP@"
+# its earlier name: never both at once (a rollback to an older release installs that one again)
+Conflicts=waudio-modelserver.service
+# the owner's services that would hold the same port or GPU (deploy's DEPLOY_CONFLICTS): never run at once with this
+# one (starting either stops the other); the line goes when there are none
+@CONFLICTS@
+# a server that can't start (its port taken, a broken release) stops being restarted after 10 tries in 5 minutes
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=@USER@
+Group=@GROUP@
+WorkingDirectory=@APP@/code/backend
+ExecStart="@PY@" -m waudio.modelserver --config "@APP@/modelserver.toml" run
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=120
+MemoryMax=28G
+MemorySwapMax=0
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=multi-user.target

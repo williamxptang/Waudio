@@ -1,10 +1,13 @@
 # Waudio settings. The settings window (menu bar → Settings…) edits these lines and applies
 # them at once; you can also edit here and choose Restart.
+#
+# Where this file lives: config.toml at the repo root, or the file the environment variable WAUDIO_CONFIG names
+# (the installed app sets it to ~/Library/Application Support/<name>/config.toml). Reading and saving both use it.
 
 [engine]
 backend = "mlx_audio"                  # model runner: backend/waudio/engine/models/<name>.py
 models_dir = "~/Documents/Speech/ASR"      # where the settings window looks for models
-model = "~/Documents/Speech/ASR/Qwen3-ASR-0.6B/Qwen3-ASR-0.6B-mlx-int8"
+model = "~/Documents/Speech/ASR/Qwen3-ASR-1.7B/Qwen3-ASR-1.7B-mlx-int8"
 languages = []                         # in order, max 2, e.g. ["Cantonese", "English"]: one = always that
                                        # language; two = either, anything else redone in the first; [] = auto
 language = "auto"                      # used only when languages is empty: "auto" or one language
@@ -67,7 +70,7 @@ spot = [0.5, 0.0]                      # fixed: share of the screen across (0 le
 
 [ui]
 theme = "system"                       # "system", "light", "dark" — the settings window and the pill
-developer = true                       # Developer section (bottom of Settings); on while testing, turn off in General
+developer = false                      # Developer section (bottom of Settings); turn it on in General
 hide_unusable = true                   # Settings → Model (ASR, TTS, OCR) leaves out models this Mac can't run (originals, …)
 
 [history]
@@ -93,6 +96,8 @@ sentence_pause_ms = 450                # quiet after a sentence (. ! ? 。), les
 clause_pause_ms = 150                  # after a long sentence's piece cut at a comma, semicolon or colon
 paragraph_pause_ms = 700               # after the last sentence of a paragraph or list item
 volume = 0.5                           # 0.1 – 1.0: 0.5 = every sentence at the same, normal loudness; 1.0 = twice as loud
+keep_output_s = 120                    # after a reading the speaker stays on, silent, this long (0 – 600 s; 0 = off): the next
+                                       # reading starts at once with nothing cut (AirPlay/Bluetooth speakers lose the first seconds waking)
 stream_chunk_s = 0.96                  # Breeze reads in chunks this long (0.32 – 2, whole 0.08 s frames): smaller starts sooner,
                                        # but every join is a little rough; 0.64 – 1 sounds cleanest (Developer → TTS)
 unload_after_minutes = 10              # free the voice model's memory after this long unused; 0 = keep it
@@ -101,3 +106,36 @@ unload_after_minutes = 10              # free the voice model's memory after thi
 models_dir = "~/Documents/Speech/OCR"      # where Settings → Model → OCR finds page-reading models (the app doesn't read pages yet; the OCR harness does)
 level = "high"                         # Performance: "low" (PP-OCR, CPU), "standard" (GLM-OCR fast mode), "high" (GLM-OCR), "custom"
 reader = ""                            # level "custom": the page reader's folder ("" = PP-OCR alone)
+
+[hub]
+# One API on this Mac for dictation, read-aloud, reading pages and the LLM (plan 6): Waudio's own features, its
+# plugins and your other programs use it. Dictation, read-aloud and page reading go to the backends listed, in order:
+# "mac" (this Mac's models), "server" (your model server, on your network). Every LLM call goes to Wbridge, the LLM
+# bridge on this Mac (Settings → LLM): there is no setting for it here. (An older file's llm, llm_profiles,
+# providers and llm_via are still read, and ignored.)
+on = true
+port = 8686                     # 127.0.0.1 only
+tokens = "required"             # "required": every program sends its own token (Settings → Hub → Who can use it); "local": none
+fallback = true                 # a backend that fails before its answer starts: the next one in the list
+cooldown_s = 30.0               # a backend that failed (busy, error, no answer) is skipped this long
+max_hops = 2                    # backends tried after the first, at most
+timeout_s = 120.0               # a backend that sends nothing this long is given up on
+wait_s = 60.0                   # how long the model server may keep a call in its GPU queue
+asr = ["mac"]                   # dictation: mac, server
+tts = ["mac"]                   # read-aloud: mac, server
+ocr = ["mac"]                   # reading pages: mac, server
+server_url = ""                 # the model server, e.g. "https://10.0.0.5:8080" (it speaks https with its own certificate)
+server_cert_sha256 = ""         # that certificate as you trusted it (Settings → Hub → Model server → Test → Trust); "" = not yet
+server_away = ""                # the same server's address away from home (e.g. its Tailscale one), used only while
+                                # server_url can't be reached; same certificate
+model_options = {}              # your options per voice model (the ⚙︎ on its card in Settings → Model): { tts = { "mac:Breeze-TTS-2-int8" = { temperature = 0.8 } } }
+wbridge_url = "http://127.0.0.1:11434/route/v1"  # Wbridge's pass-through address (its key is in this Mac's keychain, named "wbridge")
+
+[plugins]
+# Plugins (docs/plugins.md): folders whose subfolders each hold one plugin, read after the default one
+# (<data>/plugins/installed, always read). Added and removed in Settings → Plugins. A plugin runs only once you approved it (Settings → Plugins), and again after any change to it.
+dirs = []
+quiet_hours = "23:30-08:00"     # this Mac's time: no plugin sound then (its actions, its speak, a speaker lease)
+always_allow = []               # "plugin-id:action-id" that change something and still need no yes each time
+idle_stop_s = 300.0             # a plugin unused this long is stopped (started again on its next use)
+daily_calls = 200               # each plugin's hub calls a day (0: no cap); one plugin's own: Settings → Hub → Who can use it

@@ -7,6 +7,7 @@ other input stops the dictation cleanly.
 
   python3 backend/tests/test_app.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import shutil, sys, tempfile, threading, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -47,7 +48,7 @@ class R:  # engine result
     def __init__(s, t): s.text, s.language, s.audio_s, s.secs, s.cut, s.raw = t, "English", 1.5, 0.1, False, t
 class FakeEngine:
     loaded = True; loaded_model = "x"
-    def transcribe(self, a, language=None, prefix="", strict=False, draft=""): return R("hello there")
+    def transcribe(self, a, language=None, prefix="", strict=False, draft="", should_cancel=None): return R("hello there")
     def load(self): pass
 
 a = A.App(); a.recorder = FakeRec(); a.engine = FakeEngine()
@@ -64,16 +65,16 @@ a.toggle(); run(a.toggle)
 assert ("paste", "hello there ") in calls and a.history[-1]["text"] == "hello there", calls
 # a dictation that ran to the token budget is pasted as heard, and the menu says the end may be missing
 capped = R("hello there"); capped.capped = True
-FakeEngine.transcribe = lambda self, a, language=None, prefix="", strict=False, draft="": capped
+FakeEngine.transcribe = lambda self, a, language=None, prefix="", strict=False, draft="", should_cancel=None: capped
 calls.clear(); a.toggle(); run(a.toggle)
 assert ("paste", "hello there ") in calls and "length limit" in a.notice[0], (calls, a.notice)
-FakeEngine.transcribe = lambda self, a, language=None, prefix="", strict=False, draft="": R("hello there")
+FakeEngine.transcribe = lambda self, a, language=None, prefix="", strict=False, draft="", should_cancel=None: R("hello there")
 a.notice = ("", 0.0); calls.clear(); a.toggle(); run(a.toggle)
 assert "length limit" not in a.notice[0], a.notice
 # a quiet room (noise + keyboard clicks, no voice) -> nothing transcribed, nothing pasted
 room = np.random.default_rng(2).normal(0, 0.0005, 5 * 16000).astype(np.float32)
 for at in range(1000, len(room) - 100, 7000): room[at:at + 80] += 0.3
-asked = []; FakeEngine.transcribe = lambda self, a, language=None, prefix="", strict=False, draft="", f=FakeEngine.transcribe: asked.append(1) or f(self, a)
+asked = []; FakeEngine.transcribe = lambda self, a, language=None, prefix="", strict=False, draft="", should_cancel=None, f=FakeEngine.transcribe: asked.append(1) or f(self, a)
 FakeRec.stop = lambda self, f=FakeRec.stop: (setattr(self, "active", False), room)[1]
 calls.clear(); a.toggle(); run(a.toggle)
 assert not asked and not [c for c in calls if c[0] == "paste"] and "catch" in a.status_text(), (calls, a.status_text())
@@ -151,6 +152,14 @@ except RuntimeError: pass
 restarts = []; real_restart = a.restart; a.restart = lambda: restarts.append(1)
 a._mic_stuck(wait_s=1); assert restarts == [1] and a.stuck_marker.exists()
 b = A.App(); assert "microphone got stuck" in b.notice[0] and not b.stuck_marker.exists(), b.notice  # told after the restart
+shown = []; real_hud = osd.hud; osd.hud = lambda s, d="": shown.append((s, d))
+b._icon_ready(type("Icon", (), {"visible": False})())  # once the menu-bar icon is up: the pill and VoiceOver too
+osd.hud = real_hud
+assert ("notice", b.notice[0]) in shown, shown
+shown.clear(); osd.hud = lambda s, d="": shown.append((s, d))
+c2 = A.App(); c2.notify("Copied — press ⌘V to paste"); shown.clear()  # a message of its own, before the icon is up
+c2._icon_ready(type("Icon", (), {"visible": False})()); osd.hud = real_hud
+assert not [v for v in shown if v[0] == "notice"], shown  # shown once (by notify), not again
 a.restart = real_restart; mic.CLOSE_TIMEOUT_S = 1.5
 # start silence: the start sound the mic hears never becomes words (sounds off: only the mic's click)
 r = MuteRec(); r.active = False; a.recorder = r; playing = osd.output_playing; osd.output_playing = lambda: False
@@ -167,7 +176,7 @@ a.cfg["audio"]["start_silence"] = 0.5; a.recorder = saved; osd.output_playing = 
 # detection (macOS is asked for real first: a read that fails would quietly mean detection for ever)
 osd.refresh_paste_key(); assert osd.keyboard_language(), "macOS gave no keyboard language"
 keyboard = {"code": "en"}; said = []; stricts = []; plain = FakeEngine.transcribe; real_keyboard = osd.keyboard_language, osd.run_on_main
-FakeEngine.transcribe = lambda self, a, language=None, prefix="", strict=False, draft="": said.append(language) or stricts.append(strict) or plain(self, a)
+FakeEngine.transcribe = lambda self, a, language=None, prefix="", strict=False, draft="", should_cancel=None: said.append(language) or stricts.append(strict) or plain(self, a)
 osd.keyboard_language = lambda: keyboard["code"]; osd.run_on_main = lambda fn: fn()
 two = {"languages": ["English", "Chinese"]}
 for code, switches, want in (("en", {"follow_keyboard": True, "mix_languages": False}, "English"),
@@ -204,7 +213,7 @@ b = A.App(); assert [e["text"] for e in b.history][-1] == a.history[-1]["text"] 
 a.cfg["history"]["keep_audio"] = True; a.remember("kept on disk", np.full(8000, 0.1, np.float32))
 c = A.App(); kept = c.history[-1]["id"]
 assert c.history[-1]["audio"] is None and len(c.recording_entry(kept)["audio"]) == 8000
-c.engine = FakeEngine(); c.notify = lambda m: None; calls.clear()
+c.engine = FakeEngine(); c.notify = lambda m, **kw: None; calls.clear()
 c._transcribe_again(c.recording_entry(kept))                     # the worker's job, run here
 assert ("copy", "hello there") in calls and c.store.get(kept)["text"] == "hello there"
 c.server.stop(); c.reader.close(); a.cfg["history"]["keep_audio"] = False
@@ -240,7 +249,7 @@ a.keyboard = Kb()
 # a live dictation uses the keyboard's language too, and the history says so
 a.cfg["engine"].update(follow_keyboard=True, languages=["English", "Chinese"]); real_keyboard = osd.keyboard_language, osd.run_on_main
 osd.keyboard_language = lambda: "zh-Hans"; osd.run_on_main = lambda fn: fn()
-stricts = []; FakeEngine.transcribe = lambda self, a, language=None, prefix="", strict=False, draft="": stricts.append(strict) or plain(self, a)
+stricts = []; FakeEngine.transcribe = lambda self, a, language=None, prefix="", strict=False, draft="", should_cancel=None: stricts.append(strict) or plain(self, a)
 a.toggle(); live = a.live; assert live.fixed == "Chinese", live.fixed
 run(a.toggle); assert a.store.recent(1)[0]["lang"] == "Chinese" and stricts and all(stricts), (a.store.recent(1), stricts)
 FakeEngine.transcribe = plain
@@ -263,11 +272,11 @@ a._sound = real_sound
 
 # a live dictation whose piece ran to the token budget says so too
 plain_live = FakeEngine.transcribe
-FakeEngine.transcribe = lambda self, a, language=None, prefix="", strict=False, draft="": capped
-told = []; real_notify = a.notify; a.notify = lambda m: told.append(m) or real_notify(m)
+FakeEngine.transcribe = lambda self, a, language=None, prefix="", strict=False, draft="", should_cancel=None: capped
+told = []; real_notify = a.notify; a.notify = lambda m, **kw: told.append(m) or real_notify(m, **kw)
 talking = (np.sin(np.arange(3 * 16000) / 5) * 0.3).astype(np.float32)  # no pause: every tick transcribes it again
 real_snapshot = FakeRec.snapshot; FakeRec.snapshot = lambda self: talking if self.active else np.zeros(0, np.float32)
-passes = []; FakeEngine.transcribe = lambda self, a, language=None, prefix="", strict=False, draft="": passes.append(1) or capped
+passes = []; FakeEngine.transcribe = lambda self, a, language=None, prefix="", strict=False, draft="", should_cancel=None: passes.append(1) or capped
 a.notice = ("", 0.0); a.toggle(); wait_until(lambda: len(passes) >= 3, what="several live passes"); run(a.toggle)
 assert "length limit" in a.notice[0] and sum("length limit" in m for m in told) == 1, (a.notice, told)
 a.notify = real_notify; FakeRec.snapshot = real_snapshot; FakeEngine.transcribe = plain_live
@@ -279,6 +288,22 @@ a.cancel(); at_cancel = len(typed); nothing_more_for(0.8)
 wait_until(lambda: a.pending == 0, what="the cancelled dictation to finish")
 assert len(typed) == at_cancel, f"typed after cancel: {typed[at_cancel:]}"
 assert ("hud", "done") not in calls and a.pending == 0 and len(a.history) == n_before + 1, (calls, a.pending)
+
+# cancel reaches a pass running far away: its should_cancel turns true, and a pass ended by it says nothing
+from waudio.engine.engine import Cancelled
+asks, plain_live = [], FakeEngine.transcribe
+def far_pass(self, a_, language=None, prefix="", strict=False, draft="", should_cancel=None):
+    asks.append(should_cancel)
+    if should_cancel is not None and should_cancel():
+        raise Cancelled()
+    return plain_live(self, a_)
+FakeEngine.transcribe = far_pass
+calls.clear(); told = []; real_notify = a.notify; a.notify = lambda m, **kw: told.append(m) or real_notify(m, **kw)
+a.toggle(); wait_until(lambda: a.live and a.live.text.strip(), what="the live session's first words")
+assert asks and asks[-1] is not None and asks[-1]() is False, "each pass can be cancelled; not yet"
+a.cancel(); wait_until(lambda: a.pending == 0, what="the cancelled dictation to finish")
+assert asks[-1]() is True and not told, ("Esc reaches the pass", told)
+a.notify = real_notify; FakeEngine.transcribe = plain_live
 
 # back-to-back: your keys reach every session still typing or correcting
 a.keyboard.on_user_key = a.user_key
@@ -340,5 +365,20 @@ a._sound = real_sound; a.cfg["audio"].clear(); a.cfg["audio"].update(keep)
 # belong in the model workers, which give them back on unload
 heavy = sorted(m for m in ("mlx", "mlx_audio", "torch", "scipy", "transformers") if m in sys.modules)
 assert not heavy, f"the app loaded {heavy}"
+# quit: a second call returns at once; before the menu-bar icon runs (the host went in that gap) it ends the process
+# itself, since the icon's stop() would do nothing; once the icon runs, its stop() is what ends it
+exits, stops = [], []
+import os; real_exit = os._exit; os._exit = lambda code=0: exits.append(code)
+try:
+    for icon_runs, want_exits in ((False, [0]), (True, [])):
+        q = A.App(); q.icon = type("Icon", (), {"stop": lambda self: stops.append(1)})()
+        q.cfg["audio"]["others"] = "off"
+        if icon_runs: q.icon_running.set()  # running, though not shown yet
+        exits.clear(); stops.clear()
+        q.quit(); q.quit()
+        assert stops == [1] and exits == want_exits, (icon_runs, stops, exits)  # (twice called, once done)
+        q.server.stop()
+finally:
+    os._exit = real_exit
 print("app paths: ok"); print("status:", a.status_text())
 a.server.stop()

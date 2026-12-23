@@ -182,6 +182,10 @@ class History:
         "" removes it."""
         return self._set(entry_id, "said", str(text or "").strip() or None)
 
+    def note(self, entry_id, text):
+        """A mark on a dictation (sleep or lock ended it, not pasted): History shows it under the text."""
+        return self._set(entry_id, "note", str(text or "").strip() or None)
+
     def _set(self, entry_id, key, value):
         with self.lock:
             entries = self._read()

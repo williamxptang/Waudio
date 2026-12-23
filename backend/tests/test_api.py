@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Settings server + API over real HTTP, on a temporary copy of config.example.toml (yours is untouched).
-No menu-bar icon, no keyboard listener, no model load.
+No menu-bar icon, no keyboard listener, no model load. (Saving settings and the pill: test_api_settings.py; read aloud's voices: test_api_voices.py.)
 
   python3 backend/tests/test_api.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import json, shutil, sys, tempfile, threading, urllib.error, urllib.request
 from pathlib import Path
 
@@ -78,235 +79,13 @@ def main():
         (md / "config.json").write_text(json.dumps({"model_type": "qwen3_asr", "quantization": {"bits": 8},
                                                     "support_languages": ["English", "Chinese", "Cantonese"]}))
         header = json.dumps({"__metadata__": {"format": fmt}}).encode()
-        (md / "model.safetensors").write_bytes(len(header).to_bytes(8, "little") + header + b"\0" * 11_000_000)
+        scratch.sized(md / "model.safetensors", len(header).to_bytes(8, "little") + header, 8 + len(header) + 11_000_000)
     a.cfg["engine"]["models_dir"] = str(asr)
     a.cfg["engine"]["model"] = str(asr / "Qwen3-ASR-0.6B" / "Qwen3-ASR-0.6B-mlx-int8")
     code, body = call("GET", "/api/state")
     s = json.loads(body)
     assert code == 200 and s["shortcut_label"] and s["model"]["runner"] == "mlx_audio", s["model"]
 
-    # settings: valid ones save to the file, invalid ones explain why
-    assert setting("shortcut", "keys", "cmd+shift+space")[1]["settings"]["shortcut"]["keys"] == "shift+cmd+space"
-    assert 'keys = "shift+cmd+space"' in tmp.read_text()
-    code, r = setting("shortcut", "keys", "d")
-    assert code == 400 and "modifier" in r["error"]
-    assert setting("engine", "script", "s2hk")[0] == 200
-    assert setting("engine", "language", "Klingon")[0] == 400
-    assert setting("engine", "hotwords", "Qwen, MLX，旺角")[1]["settings"]["engine"]["hotwords"] == ["Qwen", "MLX", "旺角"]
-    assert setting("engine", "backend", "x")[0] == 400
-    breeze_dir = Path(tempfile.mkdtemp()); (breeze_dir / "config.json").write_text('{"model_type": "breeze_tts"}')
-    other_dir = Path(tempfile.mkdtemp()); (other_dir / "config.json").write_text('{"model_type": "whisper"}')
-    before = a.cfg["read"]["model"]
-    assert setting("read", "model", str(breeze_dir))[0] == 200 and a.cfg["read"]["model"] == str(breeze_dir)
-    assert setting("read", "model", str(other_dir))[0] == 400 and a.cfg["read"]["model"] == str(breeze_dir)
-    a.cfg["read"]["model"] = before
-    for section, key in (("engine", "follow_keyboard"), ("engine", "mix_languages"), ("read", "same_take"),
-                         ("dictation", "trim_pauses"), ("dictation", "pause_by_speech"),
-                         ("ui", "hide_unusable")):  # switches: anything truthy is stored as a real bool
-        assert setting(section, key, 1)[1]["settings"][section][key] is True
-        assert setting(section, key, 0)[1]["settings"][section][key] is False
-
-    # the speech gate (Developer): quietest speech and least speech, in range only
-    assert setting("audio", "speech_floor_db", -45)[1]["settings"]["audio"]["speech_floor_db"] == -45 and a.speech_gate() == (-45, 0.25)
-    assert setting("audio", "speech_floor_db", -20)[0] == 400 and setting("audio", "speech_floor_db", -80)[0] == 400
-    assert setting("audio", "min_speech_s", 0.5)[0] == 200 and a.speech_gate() == (-45, 0.5)
-    assert setting("audio", "min_speech_s", 0)[0] == 400 and setting("audio", "min_speech_s", 2)[0] == 400
-    assert setting("audio", "vad", False)[1]["settings"]["audio"]["vad"] is False
-    assert setting("audio", "vad", True)[1]["settings"]["audio"]["vad"] is True
-    # pill, text clean-up
-    assert setting("pill", "opacity", 0.8)[1]["settings"]["pill"]["opacity"] == 0.8 and "opacity = 0.8" in tmp.read_text()
-    for edge in (0.1, 1.0):  # transparency from none to 90 %
-        assert setting("pill", "opacity", edge)[0] == 200, edge
-    for bad in (0.05, 1.1):
-        assert setting("pill", "opacity", bad)[0] == 400, bad
-    assert setting("pill", "scale", 1.35)[1]["settings"]["pill"]["scale"] == 1.35 and "scale = 1.35" in tmp.read_text()
-    for edge in (0.8, 1.8):
-        assert setting("pill", "scale", edge)[0] == 200, edge
-    for bad in (0.79, 1.81, True, "large"):
-        assert setting("pill", "scale", bad)[0] == 400, bad
-    assert setting("pill", "enabled", False)[1]["settings"]["pill"]["enabled"] is False
-    # where it sits: above the text, under the pointer, or a fixed spot (a share of the screen across and down)
-    for where in ("pointer", "fixed", "text"):
-        assert setting("pill", "position", where)[1]["settings"]["pill"]["position"] == where
-    assert setting("pill", "position", "corner")[0] == 400
-    assert setting("pill", "spot", [0.5, 0])[1]["settings"]["pill"]["spot"] == [0.5, 0.0] and "spot = [0.5, 0.0]" in tmp.read_text()
-    for bad in ([1.2, 0], [0.5, -0.1], [0.5], "top", [0.5, "x"], [0.5, 0.5, 0.5]):
-        assert setting("pill", "spot", bad)[0] == 400, bad
-    # the host reports where you dragged it (placing mode); something garbled changes nothing
-    from waudio.platforms.macos import _host_line as host_line
-    host_line("WAUDIO_DO pill_spot 0.25 0.75\n")()
-    assert a.cfg["pill"]["spot"] == [0.25, 0.75] and "spot = [0.25, 0.75]" in tmp.read_text()
-    for garbled in ("WAUDIO_DO pill_spot 1.5 0\n", "WAUDIO_DO pill_spot x y\n", "WAUDIO_DO pill_spot 0.1\n",
-                    "WAUDIO_DO pill_spot nan 0\n", "WAUDIO_DO pill_spot 0.1 0.2 0.3\n"):
-        host_line(garbled)()
-        assert a.cfg["pill"]["spot"] == [0.25, 0.75], garbled
-    # placing mode: the page shows it from the state, which the host keeps true (it ends it on its own after two minutes)
-    placed = []
-    A.osd.pill_place = placed.append
-    setting("pill", "enabled", True); setting("pill", "position", "fixed")  # placing needs both
-    placing = lambda: json.loads(call("GET", "/api/state")[1])["pill_placing"]
-    assert placing() is False
-    assert call("POST", "/api/pill/place", {"on": True})[0] == 200 and placing() is True
-    assert call("POST", "/api/pill/place", {"on": False})[0] == 200 and placing() is False and placed == [True, False]
-    call("POST", "/api/pill/place", {"on": True})
-    host_line("WAUDIO_DO pill_placing 0\n")()
-    assert placing() is False                                   # the host ended it
-    call("POST", "/api/pill/place", {"on": True})
-    setting("pill", "enabled", False)
-    assert placing() is False and placed[-1] is False             # switching the pill off ends it
-    setting("pill", "enabled", True)
-    call("POST", "/api/pill/place", {"on": True})
-    setting("pill", "position", "text")
-    assert placing() is False and placed[-1] is False             # so does leaving Fixed spot
-    # read aloud: its own shortcut, never the dictation one (either way round)
-    assert setting("read", "keys", "ctrl+alt+r")[1]["settings"]["read"]["keys"] == "ctrl+alt+r"
-    assert setting("read", "keys", a.cfg["shortcut"]["keys"])[0] == 400
-    assert setting("shortcut", "keys", "ctrl+alt+r")[0] == 400
-    assert setting("read", "speed", 1.25)[0] == 200 and setting("read", "speed", 3)[0] == 400
-    assert setting("read", "volume", 0.5)[0] == 200 and setting("read", "volume", 0)[0] == 400
-    assert setting("read", "stream_chunk_s", 0.64)[1]["settings"]["read"]["stream_chunk_s"] == 0.64
-    assert setting("read", "stream_chunk_s", 1.0)[1]["settings"]["read"]["stream_chunk_s"] == 0.96  # whole frames
-    assert setting("read", "stream_chunk_s", 0.1)[0] == 400 and setting("read", "stream_chunk_s", 3)[0] == 400 \
-        and setting("read", "stream_chunk_s", "fast")[0] == 400
-    assert setting("read", "language", "chinese")[0] == 200 and setting("read", "language", "klingon")[0] == 400
-    assert setting("read", "voice", "no-such-voice")[0] == 400
-    assert setting("read", "model", "/nowhere")[0] == 400
-    # a model with only built-in voices can't read in a copied voice; a persona model can
-    md = Path(tempfile.mkdtemp())
-    for name, kind in (("cv", "custom_voice"), ("p", "custom_voice"), ("b", "base")):
-        (md / name).mkdir(); (md / name / "config.json").write_text(json.dumps({"model_type": "qwen3_tts", "tts_model_type": kind}))
-    (md / "p" / A.persona.MARKER).write_text("{}")
-    code, r = setting("read", "model", str(md / "cv"))
-    assert code == 400 and "built-in voices" in r["error"], r
-    assert setting("read", "model", str(md / "p"))[0] == 200 and json.loads(call("GET", "/api/state")[1])["read"]["persona_ok"] is True
-    assert setting("read", "model", str(md / "b"))[0] == 200 and json.loads(call("GET", "/api/state")[1])["read"]["persona_ok"] is False
-    # a voice preset's persona: saved as one line beside it, shown in the state, "" removes it
-    vd = Path(tempfile.mkdtemp())
-    (vd / "eva.wav").write_bytes(b"RIFF"); (vd / "eva.txt").write_text("words")
-    assert setting("read", "voices_dir", str(vd))[0] == 200 and setting("read", "voice", "eva")[0] == 200
-    persona = lambda name, text: call("POST", "/api/read/voice-persona", {"name": name, "text": text})
-    assert persona("eva", "  British,\n soft.  ")[0] == 200 and (vd / "eva.persona.txt").read_text() == "British, soft.\n"
-    assert json.loads(call("GET", "/api/state")[1])["read"]["persona"] == "British, soft."
-    assert [n for n, *_ in json.loads(call("GET", "/api/state")[1])["read"]["persona_presets"]][:2] == ["Calm & close", "Soft & breathy"]
-    # Settings lists the voices in voices.json's order, not by name
-    (vd / "anna.wav").write_bytes(b"RIFF"); (vd / "anna.txt").write_text("words")
-    (vd / "voices.json").write_text('{"eva": "Eva", "anna": "Anna"}')
-    assert json.loads(call("GET", "/api/state")[1])["read"]["voices"] == ["eva", "anna"]
-    code, body = persona("eva", "x" * 501)
-    assert code == 400 and "500" in json.loads(body)["error"]
-    assert persona("nobody", "soft")[0] == 400 and persona("../eva", "soft")[0] == 400
-    assert persona("eva", None)[0] == 400 and persona(["eva"], "soft")[0] == 400  # never saved as "None"
-    assert not (vd / "nobody.persona.txt").exists()
-    assert persona("eva", "")[0] == 200 and not (vd / "eva.persona.txt").exists()
-    assert json.loads(call("GET", "/api/state")[1])["read"]["persona"] == ""
-    assert "read" in json.loads(call("GET", "/api/state")[1]) and "voices" in json.loads(call("GET", "/api/state")[1])["read"]
-    # a voice's persona speed: saved beside it (<name>.speed.txt) with Save persona, 1.0 or no persona: no file
-    persona_at = lambda name, text, speed: call("POST", "/api/read/voice-persona", {"name": name, "text": text, "speed": speed})
-    state_read = lambda: json.loads(call("GET", "/api/state")[1])["read"]
-    assert persona_at("eva", "Soft.", 0.9)[0] == 200 and (vd / "eva.speed.txt").read_text() == "0.9\n" and state_read()["persona_speed"] == 0.9
-    for bad in (0.49, 2.01, True, "fast"):
-        assert persona_at("eva", "Soft.", bad)[0] == 400, bad
-    assert (vd / "eva.speed.txt").read_text() == "0.9\n"  # a refused speed changes nothing
-    assert persona_at("eva", "Soft.", 1.0)[0] == 200 and not (vd / "eva.speed.txt").exists() and state_read()["persona_speed"] == 1.0
-    assert persona_at("eva", "Soft.", 1.2)[0] == 200 and persona("eva", "")[0] == 200 and not (vd / "eva.speed.txt").exists()
-    # Personas: personas.json written in the list's order; a variant keeps its text and has a speed of its own
-    save_list = lambda what, entries: call("POST", f"/api/read/{what}", {what: entries})
-    variants = [{"name": "Narrator", "text": " Calm,\n clear. ", "speed": 1.0}, {"name": "Narrator · slow", "text": "Calm, clear.", "speed": 0.85}]
-    assert save_list("personas", variants)[0] == 200
-    assert json.loads((vd / "personas.json").read_text()) == {"Narrator": "Calm, clear.", "Narrator · slow": {"text": "Calm, clear.", "speed": 0.85}}
-    assert state_read()["persona_presets"] == [["Narrator", "Calm, clear.", 1.0], ["Narrator · slow", "Calm, clear.", 0.85]]
-    # a persona suits every age: an "ages" key given for one is not written, and persona_ages says every age for each
-    aged = [{"name": "Lover", "text": "Close.", "speed": 1.0, "ages": ["Old", "Adult"]}, {"name": "Any", "text": "Calm.", "speed": 1.0}]
-    assert save_list("personas", aged)[0] == 200
-    assert json.loads((vd / "personas.json").read_text()) == {"Lover": "Close.", "Any": "Calm."}
-    assert state_read()["persona_ages"] == {"Lover": list(A.tts.AGES), "Any": list(A.tts.AGES)} and state_read()["ages"] == list(A.tts.AGES)
-    save_list("personas", variants)
-    # a voice's age: <name>.age.txt beside it, Adult (the default) none; shown in its tags; names with brackets ("human[Agnes]") work
-    (vd / "human[Agnes].wav").write_bytes(b"RIFF"); (vd / "human[Agnes].txt").write_text("words")
-    (vd / "voices.json").write_text('{"eva": "Eva", "anna": "Anna", "human[Agnes]": "[F][Yorkshire][Agnes]"}')
-    age = lambda name, value: call("POST", "/api/read/voice-age", {"name": name, "age": value})
-    assert age("human[Agnes]", "Old")[0] == 200 and (vd / "human[Agnes].age.txt").read_text() == "Old\n"
-    assert state_read()["voice_tags"]["human[Agnes]"]["age"] == "Old"
-    assert age("human[Agnes]", "Adult")[0] == 200 and not (vd / "human[Agnes].age.txt").exists()
-    assert state_read()["voice_tags"]["human[Agnes]"]["age"] == "Adult"
-    for name, value in (("human[Agnes]", "old"), ("human[Agnes]", "Teen"), ("human[Agnes]", None), ("nobody", "Old"), ("../eva", "Old"), (["eva"], "Old")):
-        assert age(name, value)[0] == 400, (name, value)
-    assert not list(vd.glob("*.age.txt"))
-    assert persona("human[Agnes]", "Wry.")[0] == 200 and (vd / "human[Agnes].persona.txt").read_text() == "Wry.\n"
-    assert call("POST", "/api/read/voice-text", {"name": "human[Agnes]", "text": "new words"})[0] == 200
-    persona("human[Agnes]", "")
-    # Moods: moods.json the same way, shown in the state with their speeds
-    angry = {"name": "Angry", "text": "Angry now.", "speed": 1.08}
-    assert save_list("moods", [angry, {"name": "Sad", "text": "Sad now.", "speed": 0.9}])[0] == 200
-    assert list(json.loads((vd / "moods.json").read_text())) == ["Angry", "Sad"] and state_read()["moods"] == [["Angry", "Angry now.", 1.08], ["Sad", "Sad now.", 0.9]]
-    # a mood's ages: kept in moods.json only when it suits fewer than every age, shown in the state; a bad list refuses
-    aged = [{**angry, "ages": ["Old", "Adult"]}, {"name": "Sad", "text": "Sad now.", "speed": 0.9, "ages": list(A.tts.AGES)}, {"name": "Calm", "text": "Calm.", "speed": 1.0}]
-    assert save_list("moods", aged)[0] == 200
-    assert json.loads((vd / "moods.json").read_text()) == {"Angry": {"text": "Angry now.", "speed": 1.08, "ages": ["Adult", "Old"]},
-                                                           "Sad": {"text": "Sad now.", "speed": 0.9}, "Calm": {"text": "Calm.", "speed": 1.0}}
-    assert state_read()["mood_ages"] == {"Angry": ["Adult", "Old"], "Sad": list(A.tts.AGES), "Calm": list(A.tts.AGES)}
-    for bad in ([], ["Teen"], "Adult", [1]):
-        assert save_list("moods", [{**aged[0], "ages": bad}])[0] == 400, bad
-    assert json.loads((vd / "moods.json").read_text())["Angry"]["ages"] == ["Adult", "Old"]  # a refused list changes nothing
-    # a bad entry refuses the whole list and writes nothing
-    for what, longest in (("moods", A.tts.MOOD_MAX), ("personas", A.tts.PERSONA_MAX)):
-        before_file = (vd / f"{what}.json").read_text()
-        for bad in ([angry, {**angry, "name": " angry "}], [{**angry, "name": ""}], [{**angry, "text": " "}],
-                    [{**angry, "text": "y" * (longest + 1)}], [{**angry, "speed": 2.01}], [{**angry, "speed": 0.49}],
-                    [{**angry, "speed": True}], ["Angry"], "Angry"):
-            code, body = save_list(what, bad)
-            assert code == 400 and json.loads(body)["error"], (what, bad)
-        assert (vd / f"{what}.json").read_text() == before_file, what
-        assert save_list(what, [{**angry, "text": "y" * longest, "speed": 2.0}])[0] == 200  # both ends allowed
-    assert save_list("personas", [])[0] == 200 and state_read()["persona_presets"][0][0] == "Calm & close"  # none: the built-in ones
-    save_list("moods", [angry, {"name": "Sad", "text": "Sad now.", "speed": 0.9}])
-    # the fixed mood speed: a switch and a number in PART_SPEED
-    assert setting("read", "mood_speed_fixed", 1)[1]["settings"]["read"]["mood_speed_fixed"] is True
-    assert setting("read", "mood_speed", 1.234)[1]["settings"]["read"]["mood_speed"] == 1.23 and "mood_speed = 1.23" in tmp.read_text()
-    for bad in (0.49, 2.01, True, "fast"):
-        assert setting("read", "mood_speed", bad)[0] == 400, bad
-    # ▶ Preview with a mood: the sample in the voice's persona with the mood first, at the speed a line with
-    # that mood reads at (here the fixed mood speed × the persona's own); without one, the sample as before
-    heard = []
-    real_parts, real_read = a.reader.read_parts, a.reader.read
-    a.reader.read_parts, a.reader.read = heard.append, (lambda text: heard.append(text))
-    persona_at("eva", "Soft.", 1.2)
-    assert call("POST", "/api/read/preview", {"mood": "Angry"})[0] == 200
-    (sample, voice, how, pace), = heard[-1]
-    assert (sample, voice, how) == (A.App.PREVIEW[a.cfg["read"]["language"]], None, f"Angry now. {A.tts.MOOD_LEAD} Soft.") and abs(pace - 1.2 * 1.23) < 1e-9, heard[-1]
-    setting("read", "mood_speed_fixed", False)
-    assert call("POST", "/api/read/preview", {"mood": "Sad"})[0] == 200 and abs(heard[-1][0][3] - 1.2 * 0.9) < 1e-9
-    assert call("POST", "/api/read/preview", {})[0] == 200 and isinstance(heard[-1], str)
-    assert call("POST", "/api/read/preview", {"mood": "Calm"})[0] == 400
-    # a mood that doesn't suit the chosen voice's age is refused; one that does is read
-    save_list("moods", [{**angry, "ages": ["Adult", "Old"]}, {"name": "Sad", "text": "Sad now.", "speed": 0.9}])
-    (vd / "eva.age.txt").write_text("Young"); chosen_before, a.cfg["read"]["voice"] = a.cfg["read"].get("voice"), "eva"
-    n_heard = len(heard)
-    code, body = call("POST", "/api/read/preview", {"mood": "Angry"})
-    assert code == 400 and "age" in json.loads(body)["error"] and len(heard) == n_heard
-    assert call("POST", "/api/read/preview", {"mood": "Sad"})[0] == 200 and len(heard) == n_heard + 1
-    (vd / "eva.age.txt").unlink(); a.cfg["read"]["voice"] = chosen_before
-    a.reader.read_parts, a.reader.read = real_parts, real_read
-    persona("eva", "")
-    # built-in voices: offered by a persona model that keeps CustomVoice's parts, chosen like a preset, a persona each
-    (md / "p" / "config.json").write_text(json.dumps({"model_type": "qwen3_tts", "tts_model_type": "custom_voice",
-                                                      "talker_config": {"spk_id": {"ryan": 1, "serena": 2}}}))
-    assert setting("read", "model", str(md / "p"))[0] == 200
-    assert json.loads(call("GET", "/api/state")[1])["read"]["builtin_voices"] == []  # no CustomVoice parts in it yet
-    (md / "p" / A.persona.CUSTOMVOICE).parent.mkdir(); (md / "p" / A.persona.CUSTOMVOICE).write_bytes(b"x")
-    st = json.loads(call("GET", "/api/state")[1])["read"]
-    assert [v for v, _ in st["builtin_voices"]] == ["builtin:serena", "builtin:ryan"] and st["voice_builtin"] is False, st
-    assert setting("read", "voice", "builtin:serena")[0] == 200 and setting("read", "voice", "builtin:nobody")[0] == 400
-    st = json.loads(call("GET", "/api/state")[1])["read"]
-    assert st["voice_builtin"] is True and st["voice_text"] is None and st["voice_blend"] is None, st
-    assert persona("builtin:serena", "Very happy.")[0] == 200 and (vd / "builtin-serena.persona.txt").read_text() == "Very happy.\n"
-    assert json.loads(call("GET", "/api/state")[1])["read"]["persona"] == "Very happy."
-    assert persona("builtin:nobody", "x")[0] == 400 and persona("builtin:serena", "")[0] == 200
-    assert not (vd / "builtin-serena.persona.txt").exists()
-    assert setting("read", "model", str(md / "b"))[0] == 200 and setting("read", "voice", "builtin:serena")[0] == 400  # Base: none
-    a.cfg["read"]["voice"] = "builtin:serena"  # left over in config.toml: shown as not a usable built-in voice
-    assert json.loads(call("GET", "/api/state")[1])["read"]["voice_builtin"] is False
-    assert setting("read", "voice", "eva")[0] == 200
     # history: list newest first + search, copy, delete, clear; settings validated
     a.store.add("first words"); a.store.add("second words")
     lst = json.loads(call("GET", "/api/history")[1])

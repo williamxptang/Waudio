@@ -6,7 +6,7 @@ urgent_thread()  the calling thread's work is something the user is waiting for 
 wire_model()     keep the model a worker just loaded in RAM: with MLX (Apple's GPU), its weights are wired, so
                  another program's memory use can't push them out to swap and stall the next sentence. The
                  worker process exits on unload, and the wiring goes with it. Without MLX it does nothing (None).
-Neither can raise Waudio above other programs; heavy runs of our own yield instead (tests/run.py: YIELD_NICE).
+Neither can raise Waudio above other programs; heavy runs of our own yield instead (the test runner's YIELD_NICE).
 
 Not here, on purpose: the microphone's and speaker's own audio callbacks run on CoreAudio's real-time thread, above
 user-interactive already. No App Nap opt-out (NSProcessInfo beginActivity) either: measured 2026-11-12, Activity Monitor

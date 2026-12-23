@@ -7,7 +7,7 @@ a Safari extension's sandbox can reach), readable by your user only (folder 0700
 network port, and no other way in.
 One JSON object per connection, one JSON answer ({"ok": true, ...} or {"ok": false, "error": "..."}),
 then the connection closes. The text is never logged."""
-import json, logging, os, socket, threading
+import base64, binascii, json, logging, os, socket, threading
 
 from .. import NAME, VERSION
 from .. import platforms as osd
@@ -25,12 +25,16 @@ COMMANDS = {  # name: what it does; each is answered by cmd_<name>
     "status": "reading or not, paused or not, which part, with the voices and personas",
     "voices": "the voices to choose from, and the chosen one",
     "personas": "the persona presets' names, and the moods'",
+    "ocr": "the text in a picture (PNG or JPEG), read by the hub's page reading",
+    "pdf": "a PDF's text from a page on, as paragraphs (a page that is only a picture: read by the page reading)",
 }
 SOCKET = "waudio.sock"
 
-MAX_REQUEST = 4_000_000  # bytes (200k characters of escaped CJK fit)
+MAX_REQUEST = 48_000_000  # bytes: a picture or a PDF, base64 (200k characters of escaped CJK fit many times over)
 MAX_CHARS = 200_000      # like the Services menu: a whole book must not freeze anything
 MAX_PARTS = 2_000        # parts in one reading (a long story turn has a few dozen)
+MAX_IMAGE = 12_000_000   # bytes of one picture to read (a screen in JPEG is well under 1 MB)
+MAX_PDF = 32_000_000     # bytes of one PDF (base64: under MAX_REQUEST)
 
 
 class ApiSocket:
@@ -84,16 +88,22 @@ class ApiSocket:
         with conn:
             conn.settimeout(5)
             try:
-                data = b""
+                data = bytearray()  # (grown in place: a large request isn't copied again for each piece)
                 while len(data) <= MAX_REQUEST and not data.endswith(b"\n"):
-                    part = conn.recv(65536)
+                    part = conn.recv(1 << 20)
                     if not part:
                         break
                     data += part
                 if len(data) > MAX_REQUEST:
                     answer = {"ok": False, "error": "too much text"}
                 else:
-                    answer = self.handle(json.loads(data or b"{}"))
+                    line, _, rest = bytes(data).partition(b"\n")
+                    req = json.loads(line or b"{}")
+                    links = getattr(self.app, "links", None)
+                    if isinstance(req, dict) and req.get("cmd") == "link" and links is not None:
+                        links.attach(conn, rest)  # (docs/API.md, "The link"): the connection is the link now
+                        return
+                    answer = self.handle(req)
             except (ValueError, TypeError):
                 answer = {"ok": False, "error": "not a request"}
             except OSError:
@@ -219,7 +229,69 @@ class ApiSocket:
                 "personas": [n for n, *_ in tts.persona_presets(cfg.get("voices_dir", ""))],
                 "moods": list(tts.moods(cfg.get("voices_dir", ""))),
                 "ages": list(tts.AGES), "persona_ages": tts.persona_ages(cfg.get("voices_dir", "")),
-                "mood_ages": tts.mood_ages(cfg.get("voices_dir", ""))}
+                "mood_ages": tts.mood_ages(cfg.get("voices_dir", "")),
+                "default_age": tts.DEFAULT_AGE}  # a voice whose tags give no age is this one (for mood_ages)
+
+    def cmd_ocr(self, req, cfg):
+        """{"image": base64 of a PNG or JPEG} -> {text, backend}: read through the hub's OCR route as the app's own call
+        (Live), so the owner's route and fallback hold; the text is never logged."""
+        data = req.get("image")
+        if not isinstance(data, str) or not data:
+            return {"ok": False, "error": "no picture"}
+        if len(data) > MAX_IMAGE * 4 // 3 + 4:
+            return {"ok": False, "error": "picture too large"}
+        try:
+            image = base64.b64decode(data, validate=True)
+        except (binascii.Error, ValueError):
+            return {"ok": False, "error": "no picture"}
+        if not (image.startswith(b"\x89PNG\r\n\x1a\n") or image.startswith(b"\xff\xd8\xff")):
+            return {"ok": False, "error": "not a PNG or JPEG"}
+        return self.read_picture(image)
+
+    def cmd_pdf(self, req, cfg):
+        """{"data": base64 of a PDF, "first": the page to start from (1)} -> its pages' paragraphs from there, as far as
+        one reading takes (engine/pdftext.py), and the page to go on from. A page that is only a picture is read by the
+        hub's page reading. The text is never logged."""
+        from ..engine import pdftext
+        data, first = req.get("data"), req.get("first", 1)
+        if not isinstance(data, str) or not data:
+            return {"ok": False, "error": "no PDF"}
+        if isinstance(first, bool) or not isinstance(first, int) or first < 1:
+            return {"ok": False, "error": "not a request"}
+        if len(data) > MAX_PDF * 4 // 3 + 4:
+            return {"ok": False, "error": "PDF too large"}
+        try:
+            pdf = base64.b64decode(data, validate=True)
+        except (binascii.Error, ValueError):
+            return {"ok": False, "error": "no PDF"}
+
+        failed = []  # the page reading's reason a scanned page gave no text (the first one), said with the answer
+
+        def ocr(image):
+            out = self.read_picture(image)
+            if not out["ok"] and not failed:
+                failed.append(out["error"])
+            return out["text"] if out["ok"] else ""
+        try:
+            out = pdftext.read(pdf, first, ocr=ocr)
+        except pdftext.PdfError as e:
+            return {"ok": False, "error": str(e)}
+        if failed:
+            out["ocr_error"] = failed[0]
+        log.info(f"API: read a PDF, pages {out['first']}-{out['last']} of {out['pages']} ({len(out['ocr'])} by OCR)")
+        return {"ok": True, **out}
+
+    def read_picture(self, image):
+        hub = getattr(self.app, "hub", None)
+        if hub is None:
+            return {"ok": False, "error": getattr(self.app, "hub_problem", None) or f"{NAME}'s hub isn't running"}
+        from ..hub.errors import HubError
+        try:
+            out = hub.read_page(image)
+        except HubError as e:
+            return {"ok": False, "error": f"couldn't read the picture: {e}"}
+        log.info(f"API: read a picture ({len(image)} bytes) on {out['backend']}: {len(out['text'])} chars")
+        return {"ok": True, "text": out["text"][:MAX_CHARS], "backend": out["backend"]}
 
     def voice_ok(self, voice):
         """None (the chosen voice), or a preset's or the persona model's built-in voice's name — never a path."""

@@ -8,6 +8,7 @@ voices folder and the engine are real). --real: the depth cache against mlx-audi
 fixed take against tests/data/breeze_reference.json (made by hand with --make-reference), and long
 reading through TtsEngine, which must keep up with real time.
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import argparse, json, re, sys, tempfile, time
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from waudio.engine import breeze, tts
 from waudio.engine.models import mlx_audio_tts as runner  # Breeze's depth cache is the runner's
 
-MODEL = Path("~/Documents/Speech/TTS/Breeze-TTS-2/Breeze-TTS-2-mlx-4bit").expanduser()
+MODEL = Path("~/Documents/Speech/TTS/Breeze-TTS-2/Breeze-TTS-2-int8").expanduser()  # the reference take is this build's
 REFERENCE = Path(__file__).resolve().parent / "data" / "breeze_reference.json"  # made by hand: --make-reference
 PERSONA = "Warm narrator"
 REFERENCE_TEXT = "The tea is still warm, and the letter is on the table."
@@ -108,6 +109,54 @@ def a_persona_is_baked_once_and_read_without_direction():
 
 
 @check
+def a_models_options_reach_its_reading_never_its_bake():
+    """The owner's options for the voice model (its ⚙︎: temperature, top_p, top_k) go into each reading's generate, on
+    the whole and the streamed path alike; a persona's bake keeps the fixed sampling (the baked voice is the voice)."""
+    cases = [None, lambda chunk: None]  # (on_chunk: whole, or streamed)
+    assert cases
+    for on_chunk in cases:
+        with tempfile.TemporaryDirectory() as t:
+            d = folder_with_voice(t); e = engine(d); m = e.model
+            e.sampling = {"temperature": 0.5, "top_k": 20}
+            e.speak("One.", persona_text="Sultry.", on_chunk=on_chunk)
+            bake, read = m.calls[0], m.calls[-1]
+            assert bake["instruct"] == "Sultry." and "temperature" not in bake and "top_k" not in bake, bake
+            assert read["text"] == "One." and read["temperature"] == 0.5 and read["top_k"] == 20, read
+
+
+@check
+def the_options_for_the_loaded_model_travel_with_each_reading():
+    """On the Mac: RemoteTts asks the app for the options of the model it has loaded (kept under the name the TTS page
+    shows it by) and sends them with each call, a program's own over them; the worker hands them to its engine for that
+    reading (only the ones a voice model takes)."""
+    from waudio.hub.options import local_voice
+    from waudio.worker.__main__ import Tts
+    from waudio.worker.remote import RemoteTts
+    sent = []
+    with tempfile.TemporaryDirectory() as t:
+        m = Path(t) / "Breeze-x"; m.mkdir()
+        (m / "config.json").write_text(json.dumps({"model_type": "breeze_tts", "quantization": {"bits": 4}}))
+        scratch.sized(m / "model.safetensors", b"x" * 8, 11_000_000)  # weights of a size a model has
+        tts.forget_scans()
+        shown = tts.scan_models(t)[0]  # the model as the TTS page lists it: its ⚙︎ keeps its options under its name
+        hub = {"model_options": {"tts": {f"mac:{shown['name']}": {"temperature": 0.7, "top_p": 0.9}}}}
+        remote = RemoteTts({"model": shown["path"], "voices_dir": ""})
+        remote.options = lambda model: local_voice(hub, model)  # as the app sets it
+        # the worker process, stood in (it runs the voice model): what the reader sends it is what is checked
+        remote.worker = SimpleNamespace(alive=True, close=lambda: None,
+                                        call=lambda name, args, **k: sent.append(args) or (None, [np.zeros(1, np.float32)]))
+        remote.loaded_model = shown["path"]
+        remote.speak("Hello.")
+        remote.speak("Hello.", sampling={"temperature": 0.2})  # a program's own, for its reading
+    assert sent[0]["options"] == {"temperature": 0.7, "top_p": 0.9}, sent  # found by the name the page shows
+    assert sent[1]["options"] == {"temperature": 0.2, "top_p": 0.9}, sent  # a program's own wins
+    worker = Tts.__new__(Tts)
+    worker.engine = SimpleNamespace(cfg=None, sampling=None, speak=lambda *a, **k: np.zeros(1, np.float32))
+    worker.speak({**sent[0], "options": {**sent[0]["options"], "thinking": True}}, [], SimpleNamespace(stopped=lambda: False))
+    assert worker.engine.sampling == {"temperature": 0.7, "top_p": 0.9}, worker.engine.sampling  # a voice model's only
+
+
+@check
 def speed_variants_of_a_persona_share_one_bake():
     with tempfile.TemporaryDirectory() as t:
         d = folder_with_voice(t); e = engine(d); m = e.model
@@ -132,6 +181,54 @@ def a_voices_accent_goes_before_its_persona_when_baked():
         assert len(list((d / breeze.FOLDER).iterdir())) == 2
         m.calls.clear(); e.speak("Two.", persona_text="")
         assert len(m.calls) == 1 and not m.calls[0].get("instruct"), "no persona: not baked, accent or not"
+
+
+@check
+def chinese_and_japanese_get_their_own_accent_not_the_voices():
+    """A voice's English accent read into Chinese or Japanese sounds foreign: those pieces bake with that
+    language's own accent line, and the persona without its accent; English pieces as before."""
+    rows = [  # (persona, its English-free form)
+        ("Speak with a standard British English accent, calm and unhurried, at normal speaking speed.",
+         "Speak calm and unhurried, at normal speaking speed."),
+        ("Speak naturally and conversationally with a light standard British English accent, bright and eager.",
+         "Speak naturally and conversationally, bright and eager."),
+        ("Speak with a standard British English accent in a low, sultry tone.", "Speak in a low, sultry tone."),
+        ("Speak with a crisp, precise upper-class English accent, low, cold and silky.", "Speak low, cold and silky."),
+        ("Hushed and calm, with the slightest trace of a French accent, as if in the dark.", "Hushed and calm, as if in the dark."),
+        ("A velvety voice, with a slow, intimate delivery and the slightest trace of a French accent, as if leaning in.",
+         "A velvety voice, with a slow, intimate delivery, as if leaning in."),
+        ("Quick and quiet, with a soft Old English lilt, plain and green.", "Quick and quiet, plain and green."),
+        ("Speak with crisp, precise, old-fashioned upper-class Received Pronunciation, arch and imperious, with a dry wit.",
+         "Speak arch and imperious, with a dry wit."),
+        ("Speak English with a strong Japanese accent: r and l said alike, a flat beat.", ""),
+        ("Speak in a British accent, calm.", "Speak calm."),
+        ("With a French accent, speak softly.", "Speak softly."),
+        ("Speak in a low voice with a French accent, slowly.", "Speak in a low voice, slowly."),
+        ("Sultry.", "Sultry."),
+    ]
+    assert rows
+    for lang, line in (("zh", "今天下了一场小雨。"), ("ja", "今朝は小雨でした。")):
+        for persona, plain in rows:
+            with tempfile.TemporaryDirectory() as t:
+                d = folder_with_voice(t); e = engine(d); m = e.model
+                (d / "ivy.accent.txt").write_text("Speak with a standard British English accent.\n")
+                e.speak(line, persona_text=persona)
+                bake, read = m.calls
+                want = " ".join(filter(None, (breeze.LANGUAGE_ACCENT[lang], plain)))
+                assert bake["instruct"] == want, (lang, persona, bake["instruct"], want)
+                assert read["text"] == line and read["cfg_scale"] == 1 and not read.get("instruct")
+    with tempfile.TemporaryDirectory() as t:  # a mood's reading pass is told the same
+        d = folder_with_voice(t); e = engine(d); m = e.model
+        (d / "ivy.accent.txt").write_text("Speak with a standard British English accent.\n")
+        mood = tts.Moody("Sad now. " + tts.MOOD_LEAD + " Speak with a standard British English accent, calm.")
+        e.speak("今天下了一场小雨。", persona_text=mood)
+        bake, read = m.calls
+        want = breeze.LANGUAGE_ACCENT["zh"] + " Sad now. " + tts.MOOD_LEAD + " Speak calm."
+        assert bake["instruct"] == read["instruct"] == want, (bake["instruct"], want)
+        m.calls.clear(); e.speak("The tea is still warm.", persona_text=mood)  # English: the voice's own, baked apart
+        bake, read = m.calls
+        assert bake["instruct"] == "Speak with a standard British English accent. " + mood, bake["instruct"]
+        assert len(list((d / breeze.FOLDER).iterdir())) == 2, "one clip a language"
 
 
 @check
@@ -313,7 +410,7 @@ def the_scan_lists_breeze_as_taking_a_persona():
     with tempfile.TemporaryDirectory() as t:
         m = Path(t) / "b"; m.mkdir()
         (m / "config.json").write_text(json.dumps({"model_type": "breeze_tts", "quantization": {"bits": 4}}))
-        (m / "model.safetensors").write_bytes(b"x" * 11_000_000)
+        scratch.sized(m / "model.safetensors", b"x" * 8, 11_000_000)
         tts.forget_scans()
         found = tts.scan_models(t)
         assert [(f["name"], f["persona"], f["quant"]) for f in found] == [("b", True, "4-bit")], found
@@ -334,7 +431,7 @@ def the_scan_names_each_models_family_and_its_bits():
         for name, (cfg, _, _) in builds.items():
             (Path(t) / name).mkdir()
             (Path(t) / name / "config.json").write_text(json.dumps(cfg))
-            (Path(t) / name / "model.safetensors").write_bytes(b"x" * 11_000_000)
+            scratch.sized(Path(t) / name / "model.safetensors", b"x" * 8, 11_000_000)
         tts.forget_scans()
         found = {f["name"]: (f["family"], f["quant"]) for f in tts.scan_models(t)}
     assert found == {name: (family, quant) for name, (_, family, quant) in builds.items()}, found

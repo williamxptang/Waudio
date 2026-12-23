@@ -8,6 +8,8 @@
 //   await waudio.readParts([{ text: "Hush now.", mood: "Whisper", pace: 0.85 }])  // mood: a name from personas().moods;
 //                                                // pace 0.5–2.0, only when personas() says pace: true
 //   await waudio.stop()
+//   await waudio.ocr(base64Png)                // {ok, text, backend}: the text in a picture (PNG or JPEG, base64)
+//   await waudio.pdf(base64Pdf, 1)             // {ok, pages, first, last, next, parts: [{page, text}], ocr, unread}
 // Every call answers {ok: true, ...} or {ok: false, error}; it never throws.
 (() => {
   const APP = "Waudio";  // the app's name (checked by test_identity.py)
@@ -34,5 +36,7 @@
     status: () => call({ cmd: "status" }),
     voices: (filter = {}) => call({ cmd: "voices", ...filter }),  // filter: {sex: "F" | "M", default: true, group: "British"}
     personas: () => call({ cmd: "personas" }),
+    ocr: (image) => call({ cmd: "ocr", image }),  // image: base64 of a PNG or JPEG
+    pdf: (data, first = 1) => call({ cmd: "pdf", data, first }),  // data: base64 of a PDF; first: the page to start from
   };
 })();

@@ -9,6 +9,9 @@ registration); what differs per OS is here, one module each. Each module provide
     open_extensions(app, run)     open that browser on its extensions page
     reveal(path, run)             show a file in the file manager
     copy_text(text, run)          put text on the clipboard
+    home() -> Path                the owner's home folder (where Set up leaves its shortcut to the folder)
+    peer_pid(conn) -> int|None    the process at the other end of a local socket (a browser's helper)
+    browser_of(pid) -> str|None   the app that started that process, as in BUNDLES (the browser, for a helper)
 
 Not under platforms/: that package loads the OS's UI toolkit (PyObjC on macOS), and install.sh runs
 browsers.py on the system's own python3, which has only the standard library. These modules too.

@@ -6,6 +6,7 @@ mood's ages kept by Save moods.
 
   python3 backend/tests/test_speech_cards.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 # needs: node, chrome
 import json, shutil, subprocess, sys, tempfile
 from pathlib import Path
@@ -22,9 +23,9 @@ A.osd.data_dir = (lambda d=Path(tempfile.mkdtemp()): d)
 A.osd.log_dir = (lambda d=Path(tempfile.mkdtemp()): d)
 
 vd = Path(tempfile.mkdtemp())
-for n in ("ana", "bea", "high-elf[Cal]", "mine-20260101-120000"):
+for n in ("ana", "bea", "tin-robot[Cal]", "mine-20260101-120000"):
     (vd / f"{n}.wav").write_bytes(b"RIFF"); (vd / f"{n}.txt").write_text("words")
-(vd / "voices.json").write_text(json.dumps({"ana": "[F][British][Ana][Shy]", "bea": "D·[F][Scottish][Bea]", "high-elf[Cal]": "[M][High Elf][Cal]"}))
+(vd / "voices.json").write_text(json.dumps({"ana": "[F][British][Ana][Shy]", "bea": "D·[F][Scottish][Bea]", "tin-robot[Cal]": "[M][Tin Robot][Cal]"}))
 (vd / "ana.age.txt").write_text("Young")
 (vd / "personas.json").write_text(json.dumps({"Any": "Calm.", "Lover": {"text": "Close.", "ages": ["Adult", "Old"]}}))  # a leftover "ages" is ignored
 (vd / "moods.json").write_text(json.dumps({"Lively": {"text": "Bright."}, "Grave": {"text": "Deep.", "ages": ["Adult", "Old"]}}))
@@ -38,12 +39,12 @@ assert p.returncode == 0, p.stderr
 seen = json.loads(p.stdout)
 
 # tagged voices as cards in voices.json's order, each with its tags; the rest apart
-assert seen["cards"] == ["ana", "bea", "high-elf[Cal]"], seen["cards"]
+assert seen["cards"] == ["ana", "bea", "tin-robot[Cal]"], seen["cards"]
 assert seen["tags"]["ana"] == ["Female", "Human", "British", "Young"], seen["tags"]["ana"]
 assert seen["tags"]["bea"] == ["D·", "Female", "Human", "Scottish", "Adult"], seen["tags"]["bea"]
-assert seen["tags"]["high-elf[Cal]"] == ["Male", "High Elf", "Adult"], seen["tags"]["high-elf[Cal]"]
+assert seen["tags"]["tin-robot[Cal]"] == ["Male", "Tin Robot", "Adult"], seen["tags"]["tin-robot[Cal]"]
 assert seen["other"] == ["mine-20260101-120000"], seen["other"]
-assert "Young1" in seen["chips"] and "High Elf1" in seen["chips"] and "Female2" in seen["chips"], seen["chips"]
+assert "Young1" in seen["chips"] and "Tin Robot1" in seen["chips"] and "Female2" in seen["chips"], seen["chips"]
 # the Young filter: Young voices and the chosen one (Bea) only; off again, all of them
 assert seen["young"] == ["ana", "bea"] and seen["unfiltered"] == seen["cards"], seen
 assert seen["chosenAfterKey"] == "bea", seen["chosenAfterKey"]  # Enter on a card's age switch is the switch's

@@ -10,12 +10,15 @@ here. The Chrome helper (packaging/chrome/waudio_native.py) passes extensions' r
     w.read_parts([{"text": "Hush now.", "mood": "Whisper", "pace": 0.85}])  # mood: from personas()["moods"];
                                    # pace 0.5–2.0, only when personas() says "pace": True
     w.stop()
+    w.ocr(open("page.png", "rb").read())  # {"ok": True, "text": ..., "backend": ...}
+    w.pdf(open("paper.pdf", "rb").read(), first=1)  # {"ok": True, "parts": [{"page": 1, "text": ...}], "next": ...}
 
 Every call answers {"ok": True, ...} or {"ok": False, "error": "..."}; it never raises."""
-import json, os, socket
+import base64, json, os, socket
 
 APP = "Waudio"  # the app's name; a copy, checked against backend/waudio/__init__.py (test_identity.py)
 APP_GROUP = "ABCDE12345.com.example.waudio"  # its app group (the socket's folder); a checked copy too
+SLOW = {"ocr": 180, "pdf": 240}  # seconds a command may take to answer (a page reader may have to load first); others: timeout
 SOCKET = os.environ.get("WAUDIO_SOCKET") or os.path.expanduser(f"~/Library/Group Containers/{APP_GROUP}/waudio.sock")
 
 
@@ -27,7 +30,7 @@ class Client:
     def call(self, req):
         """Send one request (a dict with "cmd"), return its answer."""
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        s.settimeout(self.timeout)
+        s.settimeout(max(self.timeout, SLOW.get(req.get("cmd"), 0)))
         try:
             s.connect(self.path)
         except OSError:
@@ -76,3 +79,11 @@ class Client:
 
     def personas(self):
         return self.call({"cmd": "personas"})
+
+    def pdf(self, data, first=1):
+        """data: a PDF's bytes -> {"ok": True, "pages", "first", "last", "next", "parts": [{"page", "text"}], ...}."""
+        return self.call({"cmd": "pdf", "data": base64.b64encode(data).decode(), "first": first})
+
+    def ocr(self, image):
+        """image: PNG or JPEG bytes -> {"ok": True, "text": ..., "backend": ...}."""
+        return self.call({"cmd": "ocr", "image": base64.b64encode(image).decode()})

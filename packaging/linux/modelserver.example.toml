@@ -1,0 +1,114 @@
+# The model server's settings (plan 6), an example for one 8 GB GPU. Check with:
+#   python -m waudio.modelserver --config modelserver.example.toml check
+# Memory numbers are measured (plan 6 phase 1): what the engine took, rounded up.
+# Apps in /opt/waudio, models in /opt/models. Every engine listens on 127.0.0.1 only: the server's
+# front door (phase 3) is the one way in.
+
+[server]
+gpus = "single"                 # one 8 GB card; the two-GPU layout is in the design, off in this build
+status_file = "/opt/waudio/status.json"
+log_dir = "/opt/waudio/logs"
+margin_gpu_mib = 300            # kept free on the GPU
+margin_ram_mib = 2048           # kept free in RAM: nothing may swap
+check_every_s = 2.0
+health_failures = 3             # health checks missed in a row before an engine counts as failed
+listen = "0.0.0.0:8080"         # the front door: the one address every client uses, in https only (its certificate:
+                                # tls_cert / tls_key, by default tls/server.crt and tls/server.key beside this file,
+                                # made by the installer the first time)
+wait_s = 60.0                   # how long a call may wait for its turn and its engine, unless it says (X-Waudio-Wait):
+                                # a switch back to the LLM alone is ~12 s (staging 2026-12-10)
+call_log = "/opt/waudio/logs/calls.jsonl"
+voices_dir = "/opt/waudio/voices"  # the owner's voices (copied from the Mac's voices folder), read-aloud's
+gpu_free_after_s = 60.0         # an idle GPU is emptied (every GPU engine stopped) after this long; only a call loads
+                                # one again (0: at once, -1: never; the owner's choice on the Mac's Model → LLM page wins)
+default_priority = "normal"     # a GPU call's class when the Mac's hub doesn't say it (a program calling here itself)
+control_from = ["127.0.0.1", "::1", "10.0.0.1"]  # the owner's GPU controls (/gpu): this machine and the Mac. A call
+                                # from these addresses may also say its class (X-Waudio-Priority, the Mac's hub does):
+                                # never list a proxy or tunnel that forwards other people's calls
+
+[engines.llm]
+# a llama-server start script of your own (its flags stay in it); lite by default, fast as an option
+kind = "http"
+model = "Qwen4 35B A3B"           # the name the Mac's pages and clients see (never the model file's path)
+cmd = ["/opt/llm/start-lite.sh", "--host", "127.0.0.1", "--port", "8090",
+       "--slot-save-path", "/opt/models/LLM/slots/qwen4"]  # the LLM's saved slots, beside its model
+port = 8090
+device = "gpu"
+gpu_mib = 7500                  # measured 7257 at start, up to 7459 in use (lite)
+ram_mib = 12000                 # measured 11.4 GB (lite: 11 GiB of experts locked)
+start_timeout_s = 180           # first start 30 s, restarts 11 s; room for a cold disk
+stop_grace_s = 15
+autostart = false               # on the GPU only when a call asks for it (an idle GPU stays empty)
+role = "llm"                    # the front door sends it every LLM call
+slots = 4                       # lite's -np 4 (fast: 3): that many LLM calls run at once
+call_s = 10.0                   # a typical answer, until the queue has learned it (staging: 11 s after a few)
+ready_s = 12.0                  # lite restarts in 11.0-11.2 s (fast 26 s), measured in phase 1
+keep_slots = true               # its prompts saved before a switch and restored after (0.2-0.4 s + 1-1.8 s, phase 1b)
+mode = "lite"                   # the owner's choice on the Mac (Model → LLM) wins: kept in modes.json beside the status file
+[engines.llm.modes.lite]
+cmd = ["/opt/llm/start-lite.sh", "--host", "127.0.0.1", "--port", "8090",
+       "--slot-save-path", "/opt/models/LLM/slots/qwen4"]
+slots = 4
+ready_s = 12.0
+ram_mib = 12000
+about = "Starts again in about 11 s and leaves 15-16 GB of memory free; reads long prompts about a third slower."
+[engines.llm.modes.fast]
+cmd = ["/opt/llm/start-fast.sh", "--host", "127.0.0.1", "--port", "8090",
+       "--slot-save-path", "/opt/models/LLM/slots/qwen4"]
+slots = 3                       # fast's -np 3
+ready_s = 26.0                  # fast restarts in about 26 s (phase 1)
+ram_mib = 18500                 # measured 18.1 GB
+about = "Reads long prompts faster; starts again in about 26 s, leaves about 9.6 GB free, and pushes idle system pages to swap when it starts."
+# Context sleep (a llama-server build with sleep mode: --sleep-mode context --sleep-idle-seconds 3600):
+#   unload = "/sleep"   load = '/tokenize {"content":"x"}'   loaded = "/props !is_sleeping"   unloaded_gpu_mib = 2300
+# the GPU then goes 7.4 -> 2.3 GB in 0.5 s and back in ~1 s, and read-aloud fits beside the sleeping LLM.
+
+[engines.dictation]
+# Qwen3-ASR-1.7B GGUF Q8_0 on the CPU: fits beside the LLM in either mode, never queues for the GPU
+kind = "http"
+model = "Qwen3-ASR 1.7B Q8_0"
+cmd = ["/opt/speech/llama-build/bin/llama-server",
+       "-m", "/opt/models/ASR/Qwen3-ASR-1.7B/Qwen3-ASR-1.7B-GGUF/Qwen3-ASR-1.7B-Q8_0.gguf",
+       "--mmproj", "/opt/models/ASR/Qwen3-ASR-1.7B/Qwen3-ASR-1.7B-GGUF/mmproj-Qwen3-ASR-1.7B-Q8_0.gguf",
+       "--host", "127.0.0.1", "--port", "8091", "-c", "4096", "-np", "1", "--no-webui", "-t", "12",
+       "-ngl", "0", "--no-mmproj-offload"]
+env = { LLAMA_MEDIA_MARKER = "<__media__>", CUDA_VISIBLE_DEVICES = "" }  # no CUDA context: it held 202 MiB of the
+port = 8091                                                                # card at -ngl 0 (staging 2026-12-10)
+device = "cpu"
+ram_mib = 1200                  # measured 1.04 GB
+start_timeout_s = 60
+autostart = true
+role = "asr"                    # the front door sends it every dictation call
+
+[engines.read-aloud]
+# Breeze-TTS-2 GGUF q8_0 on breeze-server: needs the GPU, so it shares it with the LLM (by class, then in order, phase 5)
+# (more than one voice model: give it modes, each { cmd, model, about }: the Mac's TTS page offers them as choices)
+kind = "http"
+model = "Breeze-TTS-2 q8_0"
+cmd = ["/opt/speech/Breeze-TTS-2.cpp/build/breeze-server",
+       "/opt/models/TTS/Breeze-TTS-2/Breeze-TTS-2-GGUF/breeze-tts-2-q8_0.gguf",
+       "--host", "127.0.0.1", "--port", "8137", "--ws-port", "-1", "--voices-dir", "/opt/waudio/voices"]
+port = 8137
+unload = "/v1/unload"
+load = "/v1/load"
+device = "gpu"
+gpu_mib = 4400                  # measured 4.3 GB loaded
+ram_mib = 1000                  # measured 0.9 GB
+start_timeout_s = 60
+autostart = false               # started when read-aloud asks for the GPU (phase 5)
+role = "tts"                    # the front door sends it every read-aloud call
+call_s = 5.0                    # one piece of text read
+ready_s = 4.8                   # start 4.8 s, load back 2.8 s (phase 1)
+unloaded_gpu_mib = 900          # unloaded, breeze-server's CUDA context still holds 856 MiB (staging 2026-12-10)
+
+[engines.ocr]
+# PP-OCR on the CPU, in a model worker (plan 5's protocol); the worker runs from this server's own code
+kind = "worker"
+model = "PP-OCR"
+cmd = ["/opt/waudio/venv/bin/python", "-m", "waudio.modelserver.worker"]  # the server's own model worker
+worker = { kind = "ocr", setup = "ppocr", models_dir = "/opt/models/OCR" }
+role = "ocr"                    # the front door sends it every page (/v1/<app>/ocr, plan 6 phase 6)
+device = "cpu"
+ram_mib = 1000
+start_timeout_s = 60
+autostart = true

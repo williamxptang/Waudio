@@ -8,6 +8,7 @@ the OCR research did (~/Documents/Speech/mlx-staging/ocr-test/results/PP-OCRv6_s
 
   python3 backend/tests/test_ocr_read.py [--real]
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import sys, tempfile, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -56,9 +57,9 @@ def fake_handler():
             self.reader = PageReader(FakeLayout(), FakeOcr(), start["setup"])
             self.info = self.reader.info
 
-        def read(self, args, arrays, ask):
+        def read(self, args, arrays, call):
             assert arrays[0].dtype == np.uint8 and arrays[0].shape == (1000, 1000, 3)  # the page arrives whole
-            return super().read(args, arrays, ask)
+            return super().read(args, arrays, call)
     return FakeHandler
 
 

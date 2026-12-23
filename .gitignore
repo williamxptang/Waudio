@@ -12,6 +12,8 @@ __pycache__/
 macos/build/
 config.toml
 .worktrees/
+# your own plugins stay out of git (an example: examples/hello-hub)
+plugins/*
 tmp/
 browser/test-out/
 browser/_metadata/

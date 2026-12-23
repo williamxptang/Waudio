@@ -1,0 +1,264 @@
+{
+  "contract": "1.0",
+  "about": "What the model server serves its callers, and what the Mac's hub relies on. Described in packaging/linux/CONTRACT.md. Names here are fixed strings: a rename of the app or the server must change none of them. The server's code reads them from here.",
+  "headers": {
+    "wait": {
+      "name": "X-Waudio-Wait",
+      "on": "request",
+      "means": "the longest the caller will wait for an engine, in seconds; above the LLM's start limit plus a minute counts as that; without it, the server's wait_s"
+    },
+    "priority": {
+      "name": "X-Waudio-Priority",
+      "on": "request",
+      "means": "a GPU call's class (see priorities); taken only from the addresses in [server] control_from, else the server's default_priority"
+    },
+    "state": {
+      "name": "X-Waudio-State",
+      "on": "answer",
+      "means": "what the engine behind the call is doing (see states), on answers the server makes itself"
+    },
+    "retry_after": {
+      "name": "Retry-After",
+      "on": "answer",
+      "means": "on a 503: seconds before trying again"
+    },
+    "sample_rate": {
+      "name": "X-Sample-Rate",
+      "on": "answer",
+      "means": "on read-aloud's sound: samples per second"
+    },
+    "sample_format": {
+      "name": "X-Sample-Format",
+      "on": "answer",
+      "means": "on read-aloud's sound: s16le"
+    }
+  },
+  "priorities": [
+    "live",
+    "normal",
+    "background"
+  ],
+  "states": [
+    "starting",
+    "ready",
+    "loading",
+    "unloading",
+    "unloaded",
+    "stopping",
+    "stopped",
+    "failed",
+    "refused",
+    "reserved"
+  ],
+  "errors": {
+    "shape": {
+      "error": {
+        "code": "the HTTP status",
+        "message": "why, in words",
+        "type": "unavailable_error on 503, else invalid_request_error"
+      }
+    }
+  },
+  "tls": {
+    "pin": "a caller over https pins the server's certificate by the SHA-256 of its DER bytes, as hex ([hub] server_cert_sha256 on the Mac)"
+  },
+  "services": [
+    {
+      "name": "contract",
+      "method": "GET",
+      "path": "/v1/contract",
+      "status": "live",
+      "answer": "{version, server, server_version, services: {name: live | off | planned}}"
+    },
+    {
+      "name": "status",
+      "method": "GET",
+      "path": "/status",
+      "status": "live",
+      "answer": "the server's status: server {state, version, host}, time, engines {name: {role, state, reason, device, since, model}}, ram_free_mib, gpu_free_mib (free memory per card; only on a server with a GPU engine), gpu_queue, modes, front, contract (this contract's version)"
+    },
+    {
+      "name": "status page",
+      "method": "GET",
+      "path": "/",
+      "status": "live",
+      "answer": "the same as a page, for people"
+    },
+    {
+      "name": "gpu",
+      "method": "GET",
+      "path": "/gpu",
+      "status": "live",
+      "answer": "the GPU queue, by card"
+    },
+    {
+      "name": "gpu controls",
+      "method": "POST",
+      "path": "/gpu",
+      "status": "live",
+      "role": "control",
+      "ask": "one of {pin: engine | null}, {free: engine}, {mode: {engine: mode}}, {free_after: seconds}, {reserve: seconds or true or null}; JSON only, from control_from, to this machine's own address or name",
+      "answer": "one of {free_after_s}, {reserved_until}, {engine, mode, when}, {pinned}, {freed}, by the control sent; 400 for a control it can't take, 409 for one it can't do now, 403 from an address not in control_from or to another host name, 415 for a body that isn't JSON, 405 for a method other than GET or POST"
+    },
+    {
+      "name": "transcriptions",
+      "method": "POST",
+      "path": "/v1/audio/transcriptions",
+      "status": "live",
+      "role": "asr",
+      "ask": "JSON {audio: base64 WAV, stream, language, context (or prompt), prefix, strict, max_tokens, response_format: json | text}, or OpenAI's form upload (the sound in the field file)",
+      "answer": "{text, language, raw, capped, looped, cut, tokens, seconds}, or the text alone as text/plain for response_format text; streamed: server-sent events transcript.text.delta, transcript.text.done (with the same fields), error"
+    },
+    {
+      "name": "speech",
+      "method": "POST",
+      "path": "/v1/audio/speech",
+      "status": "live",
+      "role": "tts",
+      "ask": "{input, voice, persona, mood, seed, temperature, top_p, top_k, response_format: pcm | wav}",
+      "answer": "sound streamed as it is made (see sound): pcm, or wav with a stream header"
+    },
+    {
+      "name": "voices",
+      "method": "GET",
+      "path": "/v1/audio/voices",
+      "status": "live",
+      "role": "tts",
+      "answer": "{voices: [name]}"
+    },
+    {
+      "name": "ocr",
+      "method": "POST",
+      "path": "/v1/waudio/ocr",
+      "status": "live",
+      "role": "ocr",
+      "ask": "{image: base64 PNG or JPEG}",
+      "answer": "{text, blocks: [...]}"
+    },
+    {
+      "name": "models",
+      "method": "GET",
+      "path": "/v1/models",
+      "status": "live",
+      "role": "llm",
+      "answer": "OpenAI's model list, the model named as the owner named it; answered from a copy while the LLM is down"
+    },
+    {
+      "name": "models (llama)",
+      "method": "GET",
+      "path": "/models",
+      "status": "live",
+      "role": "llm"
+    },
+    {
+      "name": "props",
+      "method": "GET",
+      "path": "/props",
+      "status": "live",
+      "role": "llm",
+      "answer": "llama-server's /props (default_generation_settings.n_ctx …), the model named, never its path"
+    },
+    {
+      "name": "chat",
+      "method": "POST",
+      "path": "/v1/chat/completions",
+      "status": "live",
+      "role": "llm",
+      "answer": "OpenAI's chat answer, passed through unchanged, streamed or whole"
+    },
+    {
+      "name": "completions",
+      "method": "POST",
+      "path": "/v1/completions",
+      "status": "live",
+      "role": "llm"
+    },
+    {
+      "name": "llama-server",
+      "method": "ANY",
+      "path": "/completion /completions /chat /tokenize /detokenize /infill /embedding /embeddings /rerank /reranking /apply-template /slots /health /v1/health /metrics /sleep /lora-adapters",
+      "status": "live",
+      "role": "llm",
+      "answer": "passed to the LLM unchanged"
+    },
+    {
+      "name": "embeddings",
+      "method": "POST",
+      "path": "/v1/embeddings",
+      "status": "planned",
+      "role": "embeddings",
+      "answer": "OpenAI's embeddings, from an engine of their own on the CPU (today the path reaches the LLM, as llama-server's)"
+    },
+    {
+      "name": "rerank",
+      "method": "POST",
+      "path": "/v1/rerank",
+      "status": "planned",
+      "role": "rerank",
+      "answer": "documents ranked for a query, from an engine of their own on the CPU (today the path reaches the LLM)"
+    },
+    {
+      "name": "search",
+      "method": "POST",
+      "path": "/v1/search",
+      "status": "planned",
+      "role": "search",
+      "ask": "{collection, query}",
+      "answer": "the collection's best passages for the query"
+    },
+    {
+      "name": "mcp",
+      "method": "POST",
+      "path": "/mcp",
+      "status": "planned",
+      "role": "mcp",
+      "answer": "the server's tools over the Model Context Protocol"
+    },
+    {
+      "name": "client keys",
+      "method": "ANY",
+      "path": "*",
+      "status": "planned",
+      "role": "keys",
+      "ask": "Authorization: Bearer <a key of the caller's own>",
+      "answer": "this version asks for no key: run it only on a network you trust. That and control_from are the guard"
+    }
+  ],
+  "sound": {
+    "rate": 24000,
+    "channels": 1,
+    "format": "s16le",
+    "wav_header": "a 44-byte RIFF header whose two sizes are 0xFFFFFFFF (a stream of unknown length), then the samples"
+  },
+  "llm": {
+    "passed": [
+      "/v1",
+      "/completion",
+      "/completions",
+      "/chat",
+      "/tokenize",
+      "/detokenize",
+      "/infill",
+      "/embedding",
+      "/embeddings",
+      "/rerank",
+      "/reranking",
+      "/apply-template",
+      "/lora-adapters",
+      "/slots",
+      "/props",
+      "/health",
+      "/metrics",
+      "/models",
+      "/sleep"
+    ],
+    "quick": [
+      "/health",
+      "/v1/health",
+      "/props",
+      "/slots",
+      "/metrics"
+    ],
+    "rule": "a path whose first part is in passed goes to the engine with role llm unchanged (any /v1/… path the server doesn't serve itself, too); a quick path, HEAD and OPTIONS answer at once (503 while the LLM isn't ready) and never start it; the model lists answer from a copy while it is down; every other call starts a stopped LLM and waits up to the wait header. Any other path is 404, and so is any /v1/audio/… path not listed."
+  }
+}

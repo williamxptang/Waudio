@@ -5,6 +5,7 @@ listed with their role; dictation models, unknown PaddleOCR models and placehold
 
   python3 backend/tests/test_ocr_scan.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import json, struct, sys, tempfile
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -17,13 +18,13 @@ def reader(folder, model_type, fmt=None, size=12_000_000, extra=None):
     header = json.dumps({"__metadata__": {"format": fmt}} if fmt else {"w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 4]}}).encode()
     with open(folder / "model.safetensors", "wb") as f:
         f.write(struct.pack("<Q", len(header)) + header)
-        f.write(b"\0" * size)
+        f.truncate(f.tell() + size)  # zeros the disk never writes (a sparse file)
 
 
 def paddle(folder, model_name, weights="inference.onnx", size=3_000_000):
     folder.mkdir(parents=True)
     (folder / "inference.yml").write_text(f"Global:\n  model_name: {model_name}\nPreProcess:\n  transform_ops: []\n")
-    (folder / weights).write_bytes(b"\0" * size)
+    scratch.sized(folder / weights, b"", size)
 
 
 root = Path(tempfile.mkdtemp())

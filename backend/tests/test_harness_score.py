@@ -5,6 +5,7 @@ scores low in order and full with order ignored; English word error.
 
   python3 backend/tests/test_harness_score.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

@@ -5,12 +5,12 @@
 import { api } from "../../api.js";
 import { segmented } from "../../components/controls.js";
 import { field, group, h, toast } from "../../ui.js";
-import { hideSwitch, hiding } from "./common.js";
+import { hideSwitch, hiding, routeSlice, whereItRuns } from "./common.js";
 
 export const id = "ocr";
 export const title = "OCR";
 export const note = "Experimental. Page reading: a photo or scan of a page read as text, so it can be read aloud. Not used by the app yet — choose how pages will be read; the OCR harness (Developer → OCR) reads with this choice.";
-export const slice = (s) => [s.settings.ocr, s.settings.ui?.hide_unusable];
+export const slice = (s) => [s.settings.ocr, s.settings.ui?.hide_unusable, routeSlice(s, "ocr")];
 
 const ROLES = ["page reader", "layout", "text finder", "text reader"];  // card order
 const DEFAULT_DIR = "~/Documents/Speech/OCR";  // engine/ocr DEFAULT_DIR: the API's when config.toml has none (test_ocr_scan checks)
@@ -92,8 +92,9 @@ export function render(state, { save, rerender }) {
   if (cache.key !== key) refresh();   // then the new choice, or the first scan
 
   return [
-    group("Page reading — performance", levels),
-    group("Page reading — models folder",
+    whereItRuns("ocr", state, save, rerender),
+    group("Performance", levels),
+    group("Models folder",
       h("div", { class: "field stack" },
         h("div", { class: "folder-row" },
           h("span", { class: "code", title: dir }, dir),

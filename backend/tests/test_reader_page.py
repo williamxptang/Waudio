@@ -6,11 +6,12 @@ Guardian's timeline, no link lists, captions or sign-up lines); ▶ beside a par
 
   python3 backend/tests/test_reader_page.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 # needs: node, chrome
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_reader_follow import reads_aloud
+from reader_kit import reads_aloud
 
 reads_aloud("page")
 print("reader page checks: ok")

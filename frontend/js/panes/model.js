@@ -7,8 +7,9 @@ import { h, header } from "../ui.js";
 import * as asr from "./model/asr.js";
 import * as tts from "./model/tts.js";
 import * as ocr from "./model/ocr.js";
+import * as llm from "./model/llm.js";
 
-const PAGES = [asr, tts, ocr];
+const PAGES = [asr, tts, ocr, llm];
 
 export const id = "model";
 export const title = "Model";
@@ -28,7 +29,7 @@ export function render(state, ctx) {
     ctx.rerender();
   };
   return h("div", {},
-    ...header("Model", "listen, speak, read"),
+    ...header("Model", "listen, speak, read, think"),
     h("div", { class: "subpages" }, segmented(page.id, PAGES.map((p) => [p.id, p.title]), pick)),
     h("p", { class: "opt-note" }, page.note),
     ...page.render(state, ctx));

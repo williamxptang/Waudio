@@ -14,7 +14,9 @@ How (Qwen3-ASR only reads finished audio, so the live part is built around it):
   at stop              the last open sentence is finalized the same way, then one pass over the
                        whole recording (up to FULL_PASS_S; with trim_pauses, thinking pauses
                        shortened first) corrects everything typed: it hears the full context, so a
-                       pause inside a sentence ("第。二十四名") is mended
+                       pause inside a sentence ("第。二十四名") is mended. This pass is plain: it is
+                       given no draft, so its text is the whole-recording pass's, to the character
+                       (the sentence passes before it are drafted from their live passes)
 
 Your own keys (Return for a new line, a typed word): what is typed so far stays exactly as it is,
 and dictation carries on at the new cursor.
@@ -128,10 +130,13 @@ def joiner(text):
 class LiveSession:
     def __init__(self, transcribe, out, snapshot, sr=16000, pause_s=0.8, show=None, mode="instant",
                  position=None, final_check=True, rollback=None, gate=(segments.SPEECH_FLOOR_DB, segments.MIN_SPEECH_S),
-                 language=None, trim_pauses=True, pause_by_speech=True):
+                 language=None, trim_pauses=True, pause_by_speech=True, typing_lock=None, halt=None):
         """transcribe(audio, language=None, prefix="") -> (text, language[, raw]) — script-converted
         rollback(raw) -> prefix for the next live pass, or None for no prefix rollback
         out: .type_text(s), .delete_back(n), .focused_app()
+        typing_lock: held (re-entrant) around each change on screen, its cancel check inside it: once cancelled and
+          that lock taken by someone else (the app's sleep), nothing more is typed (default: a lock of its own)
+        halt() -> True: nothing more is typed from now on, as if cancelled (the app: the Mac sleeping), checked there too
         snapshot() -> audio recorded so far (float32 mono)
         show(confirmed, unfinished): staging view for the pill, or None
         mode: "instant" or "steady" (see the module docstring)
@@ -157,6 +162,8 @@ class LiveSession:
         self.frozen = None        # reason editing stopped, or None
         self.target = out.focused_app()
         self.stopped_at = None
+        self.typing_lock = typing_lock or threading.RLock()
+        self.halt = halt or (lambda: False)
         self.cancelled = False
         self.position = position or (lambda: len(snapshot()))
         self.rebase_at = None     # samples: the user typed here; carry on after it
@@ -171,7 +178,6 @@ class LiveSession:
         self.held = None          # (full stop, joiner, pause start in samples) not typed yet
         self.rollback = rollback
         self.raw_prev = ""        # the previous live pass's raw answer, for prefix rollback
-        self.heard = []           # each closed sentence's raw answer: the final check's draft
         self.passes = 0           # live passes run (tests and the log)
         self.keys = []            # "p4" pasted 4 chars, "b2" 2 Backspaces, "w120" waited 120 ms, "x" refused (log)
         self.sentences = 0        # sentences closed at a pause (or cut when too long) before stop (log)
@@ -254,7 +260,6 @@ class LiveSession:
         self._finalize_ready(audio)
         region = audio[self.commit_at:]
         final = self._tx(region, draft=self.raw_prev)[0] if self.speech(region) else ""
-        self.heard.append(self.raw if final else "")
         self._close_sentence(final, last=True)
         if self.held:  # nothing came after the last pause: the full stop was right
             self._write_held(None)
@@ -273,7 +278,12 @@ class LiveSession:
         return self._trimmed[1]
 
     def _part(self, audio):
-        return self._tx(self._heard(audio), draft="".join(self.heard))[0].strip(" ") if self.speech(audio) else ""
+        """A plain pass, no draft: the final check must leave what a fresh pass over the recording says.
+        A drafted pass checks many tokens at a time, which rounds a little differently from one token at a
+        time (MLX's quantized matrix products are not row for row the same at any pass length), enough to
+        flip a near-tie of the model's two best picks (a comma, a character): the same quality, but not the
+        same text as the whole-recording pass, which a plain pass is."""
+        return self._tx(self._heard(audio))[0].strip(" ") if self.speech(audio) else ""
 
     def _final_check(self, audio):
         """Transcribe again from the audio and fix the text in place (module docstring)."""
@@ -317,7 +327,6 @@ class LiveSession:
                 pause = cut
             start, part = self.commit_at, region[:cut]
             final = self._tx(part, draft=self.raw_prev)[0] if self.speech(part) else ""
-            self.heard.append(self.raw if final else "")
             self.sentences += 1
             self._close_sentence(final, pause_at=start + pause)
             self.commit_at = max(self.commit_at, start + cut)  # a rebase may have moved it further
@@ -365,6 +374,12 @@ class LiveSession:
     def _write_held(self, next_text):
         """The words after a held full stop are about to be typed (None = dictation ended): type the
         full stop if they start a new sentence, then the joiner."""
+        with self.typing_lock:
+            return self._write_held_now(next_text)
+
+    def _write_held_now(self, next_text):
+        if self.halt():
+            return
         stop, join, pause_at = self.held
         self.held = None
         if self.cancelled:
@@ -387,7 +402,14 @@ class LiveSession:
     def _write(self, old, new, ours_from=0):
         """Change the typed `old` into `new` at the cursor with as few key presses as possible.
         old[ours_from:] is Waudio's own text, all of it right before the cursor (checked before
-        any Backspace)."""
+        any Backspace). Under typing_lock, cancel check included: a sleep waits for a change under way, and
+        none starts after it."""
+        with self.typing_lock:
+            return self._write_now(old, new, ours_from)
+
+    def _write_now(self, old, new, ours_from=0):
+        if self.halt():
+            return False
         if self.cancelled:
             return False
         if self.rebase_at is not None:  # the user just typed: never Backspace into their text

@@ -3,11 +3,15 @@
 // and re-renders a pane when its slice of the state changes. The status dot and the dots beside the
 // panes follow the backend's one list of problems (red / yellow; health.py).
 import { api } from "./api.js";
+import { learnNames } from "./hub.js";
 import { GROUPS, PANES } from "./panes/index.js";
 import { h, icon, toast } from "./ui.js";
 import { NAME } from "./name.js";
 
 let state = null;
+// links to places that moved: the Model page's Wbridge and Overview tabs are now the LLM section's Overview
+const moved = () => { if (/^#model\/llm\/(wbridge|overview)\b/.test(location.hash)) history.replaceState(null, "", location.search + "#llm/overview"); };
+moved();
 const paneOf = (hash) => PANES.find((p) => p.id === hash.slice(1).split("/")[0]);  // "#model/tts" -> Model (the pane reads the rest)
 let current = paneOf(location.hash) || PANES[0];  // checked against visible() once state arrives
 let lastSlice = "";
@@ -49,12 +53,40 @@ async function refresh() {
   render();
 }
 
-function render() {
+let drawn = null;  // the pane last drawn: a redraw of the same pane keeps its place on the page
+let typed = new Map();  // page|label -> what the owner typed and hasn't saved, waiting for its field to be drawn again
+const putTyped = () => {  // into each field drawn again (now, or when a pane draws it later, after an answer)
+  for (const [where, value] of typed) {
+    const [page, label] = [where.slice(0, where.indexOf("|")), where.slice(where.indexOf("|") + 1)];
+    const el = page === location.hash && main.querySelector(`[aria-label="${CSS.escape(label)}"]`);
+    if (!el) continue;
+    if (el.value === el.defaultValue) {
+      el.value = value;
+      el.dispatchEvent(new Event("input", { bubbles: true }));  // what depends on the field follows it
+    }
+    typed.delete(where);
+  }
+};
+new MutationObserver(() => { if (typed.size) putTyped(); }).observe(main, { childList: true, subtree: true });
+// polled: a redraw the owner didn't ask for (the state changed). Only then does what the owner typed and hasn't
+// saved survive it (fields matched by their page and label, also those the pane draws later); a redraw after the
+// owner's own action (a save, an add) starts its fields afresh, and a password is never kept
+function render(polled) {
+  if (!state) return;  // (a link clicked before the first answer: the pane it named is drawn when that comes)
+  learnNames(state.hub?.settings);
   lastSlice = JSON.stringify(current.slice(state));
+  const keep = drawn === current ? [main.scrollTop, document.scrollingElement.scrollTop] : null;
+  typed = polled === true && drawn === current ? new Map([...typed, ...[...main.querySelectorAll("input[aria-label], textarea[aria-label]")]
+    .filter((el) => el.type !== "checkbox" && el.type !== "password" && el.value !== el.defaultValue)
+    .map((el) => [`${location.hash}|${el.getAttribute("aria-label")}`, el.value])]) : new Map();
   main.replaceChildren(h("div", { class: "pane" }, current.render(state, { save, rerender: render, refresh })));
+  putTyped();
+  if (keep) [main.scrollTop, document.scrollingElement.scrollTop] = keep;
+  drawn = current;
 }
 
 function show(pane) {
+  if (current !== pane) current.left?.();  // what a pane holds only while it is open (a token shown once)
   current = pane;
   if (paneOf(location.hash) !== pane) history.replaceState(null, "", location.search + "#" + pane.id);
   for (const [id, el] of Object.entries(navItems)) el.classList.toggle("on", id === pane.id);
@@ -82,8 +114,12 @@ async function poll() {
   try {
     state = await api.state();
     applyChrome();
-    const busy = document.activeElement?.matches("input, textarea, select") || document.querySelector(".recording");
-    if (!busy && JSON.stringify(current.slice(state)) !== lastSlice) render();
+    const busy = document.activeElement?.matches("input, textarea, select") || document.querySelector(".recording")
+      || document.querySelector(".model-options:not([hidden])");  // a model's ⚙︎ open: its edits kept until it closes
+    if (!busy && JSON.stringify(current.slice(state)) !== lastSlice) {
+      if (current.update && drawn === current) { lastSlice = JSON.stringify(current.slice(state)); current.update(state); }  // only its own parts
+      else render(true);
+    }
   } catch {
     document.getElementById("status-text").textContent = `${NAME} is not running`;
     document.getElementById("status-dot").className = "status-dot";
@@ -93,6 +129,7 @@ async function poll() {
 matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => state && applyChrome());
 document.getElementById("status").addEventListener("click", () => { location.hash = "troubleshoot"; });  // the indicator opens the troubleshooter
 window.addEventListener("hashchange", () => {  // e.g. the host opening Settings on #permissions
+  moved();
   const pane = paneOf(location.hash);
   if (pane && !navItems[pane.id].hidden) pane !== current ? show(pane) : render();  // same pane: maybe another page of it
 });

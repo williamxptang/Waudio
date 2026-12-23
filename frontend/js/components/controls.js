@@ -18,7 +18,8 @@ export function segmented(value, options, onChange) {
   for (const [v, label] of options) {
     el.append(h("button", {
       class: "seg-pill-btn" + (v === value ? " on" : ""),
-      onClick: () => {
+      onClick: (e) => {
+        if (e.currentTarget.classList.contains("on")) return;  // already chosen: nothing to save or apply
         el.querySelectorAll(".seg-pill-btn").forEach((b) => b.classList.remove("on"));
         el.children[options.findIndex(([x]) => x === v)].classList.add("on");
         onChange(v);

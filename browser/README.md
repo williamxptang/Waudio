@@ -68,5 +68,8 @@ app on this Mac. Nothing leaves the Mac. Needs the app running and the helper re
     the main text), a picture's credit in its figure (a figure with a picture and no heading), lines that are all one
     link ("Most viewed", "Read Next"), and a heading left with nothing under it.
 - A voice or persona gone from the app: it reads with the app's own voice and says so (the site's mood and speed kept).
+- A mood is offered and sent only with a voice of an age it suits (the app's `mood_ages`, e.g. Whisper for Adult and
+  Old voices): with a Young voice the popup shows No mood, and the site's mood comes back with a voice it suits (0.7.2).
+  Refused all the same ("mood not for this age"), it reads again without the mood and says so.
 - A mood the app no longer lists isn't sent (the popup shows No mood), nor a speed to an app before 0.4.48. A mood
   or speed refused all the same ("no such mood", "bad pace"): it reads again without it, the rest kept, and says so.

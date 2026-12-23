@@ -14,7 +14,6 @@
   if (window.top !== window || globalThis.__waudioReader) return;
   globalThis.__waudioReader = true;
   const host = location.hostname.replace(/^www\./, '');
-  const MAX_PARTS = 2000, MAX_CHARS = 200000;  // what the app takes in one reading (docs/API.md)
   const BLOCK = `${PageText.BLOCKS}, h5, h6`;  // as extract.js counts a block (a Reuters <div> paragraph too)
   let reading = false, paused = false, busy = false, checker = null, blocks = null, paras = new WeakSet();
   let first = 0, at = -1, mine = null;  // this reading's first block, the block playing, its id (from the app)
@@ -22,6 +21,7 @@
   // a scroll by hand: the last input (wheel, touch, keys, the scrollbar), the scrollbar held, scrolled far away
   // (no following for the rest of this reading); only input events count, never the reader's own scrolling
   const SETTLE_MS = 1500;
+  const FOLLOW_MS = 250;  // while reading, the app is asked this often which part plays: the page moves with the pill
   let handAt = 0, handDown = false, handTimer = null, followOff = false, pressed = false;  // pressed: the mouse button is down
   // the site's voice, persona, mood and pace this reading was sent with; redo: changed while paused (read again on ▶);
   // recheck: changed while a reading was being sent; restarting: reading again after a change
@@ -42,18 +42,7 @@
     return { voice: '', persona: '', paragraphs: PageText.isWikipedia(location), ...readSites[host] };
   }
 
-  const pause = text => (/[.!?:;。！？：；]$/.test(text) ? text : text + (/[㐀-鿿]/.test(text) ? '。' : '.'));
-  function toParts(list, s) {
-    return list.map(b => {
-      const p = { text: b.kind === 'heading' ? pause(b.text) : b.text };  // a heading ends in a pause
-      if (s.voice) p.voice = s.voice;
-      if (s.persona === '-') p.persona = '';
-      else if (s.persona) p.persona = s.persona;
-      if (s.mood) p.mood = s.mood;
-      if (s.pace) p.pace = s.pace;
-      return p;
-    });
-  }
+  const { fit } = WaSpeak;  // reader/speak.js: the parts in the site's choices, as background.js sends a picture's text
 
   // the page's blocks, found again only after the page changed (not on every pointer move)
   function current() {
@@ -65,12 +54,6 @@
   }
   new MutationObserver(() => { blocks = null; }).observe(document.documentElement, { childList: true, subtree: true, characterData: true });
 
-  // as many blocks as one reading takes (the rest is left, and the reader says so)
-  function fit(list) {
-    let chars = 0, n = 0;
-    while (n < list.length && n < MAX_PARTS && chars + list[n].text.length + 1 <= MAX_CHARS) chars += list[n++].text.length + 1;
-    return list.slice(0, n);
-  }
 
   // ---------- following the reading: the block playing highlighted, kept in view ----------
   function unfollow() {
@@ -216,25 +199,7 @@
       if (!all.length) return notice(from ? 'That paragraph is gone from the page: hover it again' : 'Nothing to read on this page');
       const list = fit(all);
       first = Math.max(0, current().findIndex(b => b.el === list[0].el)); at = first;
-      // a choice the app refuses all the same is dropped and the page read again: a voice or persona gone from the
-      // app means the app's own voice (the mood and speed kept); a mood gone, or a pace refused, means without it
-      // the app's moods and whether it takes a pace: a mood it no longer lists, or a pace it doesn't take, isn't sent
-      // (the popup shows "No mood" / no Speed menu then too)
-      const takes = await wa({ cmd: 'personas' });
-      let choice = { ...s };
-      if (!(takes?.ok && (takes.moods || []).includes(choice.mood))) choice.mood = '';
-      if (!(takes?.ok && takes.pace === true)) choice.pace = null;
-      let r = await wa({ cmd: 'read', parts: toParts(list, choice) });
-      for (let tries = 0; tries < 3 && r && !r.ok; tries++) {
-        const why = r.error || '';
-        if (/no such (voice|persona)/.test(why) && (choice.voice || choice.persona)) {  // the mood and speed are kept
-          choice = { ...choice, voice: '', persona: '' }; notice(`${why}: reading with the app's own voice`);
-        }
-        else if (/no such mood/.test(why) && choice.mood) { choice = { ...choice, mood: '' }; notice(`${why}: reading without a mood`); }
-        else if (/bad pace/.test(why) && choice.pace) { choice = { ...choice, pace: null }; notice(`${why}: reading at Normal speed`); }
-        else break;
-        r = await wa({ cmd: 'read', parts: toParts(list, choice) });
-      }
+      const r = await WaSpeak.send(list, s, wa, notice);  // what the app refuses all the same is dropped, and said
       if (!r || !r.ok) { setReading(false); return notice((r && r.error) || 'No answer from the app'); }
       using = voiceOf(s);  // as chosen (what the app refused stays refused until the choice changes)
       setReading(true);
@@ -283,7 +248,7 @@
       if (st.paused !== paused) { paused = !!st.paused; ui.update(); }  // paused elsewhere (⌥R, the menu)
       if (redo && !paused) return readAgain();  // gone on elsewhere after a change while paused: in the new choice
       if (typeof st.part === 'number' && first + st.part !== at) { at = first + st.part; keepSpot(at); showPlaying(); }
-      checker = setTimeout(check, 1000);
+      checker = setTimeout(check, FOLLOW_MS);
     };
     checker = setTimeout(check, 2000);  // the first sentence is still being made
   }
@@ -382,6 +347,7 @@
   try { chrome.runtime.onMessage.addListener((m, sender, reply) => {
     if (m.type === 'reader-state') {
       spot().then(i => reply({ reading, paused, parts: current().length, rule: PageText.isWikipedia(location) ? 'Wikipedia' : 'main text',
+                               pdf: document.contentType === 'application/pdf',  // Chrome's PDF viewer (the OCR tab reads it)
                                spot: reading || i === null || i === 0 ? null : i }));
       return true;
     }
@@ -394,5 +360,6 @@
       reply({ ok: true });
     } else if (m.type === 'reader-pause') { if (reading) pauseOrGoOn(); reply({ ok: true }); }
     else if (m.type === 'reader-stop') { stop(); reply({ ok: true }); }
+    else if (m.type === 'reader-notice' && typeof m.text === 'string') { notice(m.text); reply({ ok: true }); }  // background.js: OCR's word
   }); } catch { /* reloaded */ }
 })();

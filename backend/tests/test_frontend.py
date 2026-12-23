@@ -5,6 +5,7 @@ dictation audio setting has exactly one control.
 
   python3 backend/tests/test_frontend.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 # needs: node
 import re, shutil, subprocess, sys, tempfile
 from collections import Counter
@@ -74,3 +75,30 @@ with tempfile.TemporaryDirectory() as tmp:
     assert seen["replaced"] and all("SECRET" not in u for u in seen["replaced"]) and "x=1" in seen["replaced"][-1], seen
     assert seen["replaced"][-1].endswith("#general") and "SECRET" in seen["stored"].values() and seen["sent"] == ["SECRET", "SECRET"], seen
 
+# A plugin's "hosts" setting (docs/plugins.md): what the owner types or pastes is read as the plugin reads it
+# (commas, semicolons, spaces, new lines; an address or "*.x" taken as its host); a one-word entry is refused; the
+# editor's None / list / All choice saves as "" / the list / "*" with the list kept, and reads back the same.
+probe = """
+const { readHosts, fromValue, toValue, summary } = await import(process.argv[2]);
+const eq = (a, b, what) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(what + ": " + JSON.stringify(a)); };
+const got = readHosts("wikipedia.org; reddit.com;\\nhttps://News.Example.com/a?b, *.x.example  com  wikipedia.org");
+eq(got.hosts, ["wikipedia.org", "reddit.com", "news.example.com", "x.example"], "hosts");
+eq(got.bad.map(b => b[0]), ["com"], "refused");
+eq(fromValue("wikipedia.org; reddit.com;"), { mode: "list", hosts: ["wikipedia.org", "reddit.com"] }, "semicolons");
+eq(fromValue(""), { mode: "none", hosts: [] }, "empty");
+eq(fromValue("*, a.example"), { mode: "all", hosts: ["a.example"] }, "all keeps its list");
+eq(toValue("all", ["b.example", "a.example"]), "*, a.example, b.example", "all saved");
+eq(toValue("none", ["a.example"]), "", "none saved");
+eq(toValue("list", ["b.example", "a.example", "a.example"]), "a.example, b.example", "list saved");
+eq(fromValue(toValue("list", ["a.example"])), { mode: "list", hosts: ["a.example"] }, "round trip");
+if (!summary("*").startsWith("All sites")) throw new Error("summary all");
+if (!summary("a.example, b.example, c.example, d.example").startsWith("4 sites: a.example, b.example, c.example, …"))
+  throw new Error("summary list: " + summary("a.example, b.example, c.example, d.example"));
+console.log("ok");
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    f = Path(tmp) / "probe.mjs"
+    f.write_text(probe)
+    r = subprocess.run([node, str(f), (JS / "hosts.js").as_uri()], capture_output=True, text=True, timeout=30)
+    assert r.returncode == 0 and r.stdout.strip() == "ok", r.stderr.strip() or r.stdout
+print("frontend checks: hosts editor ok")

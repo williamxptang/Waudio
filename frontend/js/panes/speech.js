@@ -267,6 +267,8 @@ export function render(state, { save, rerender, refresh }) {
       field("Speed", null, slider(r.speed ?? 1, { min: 0.8, max: 1.5, step: 0.05 }, (v) => `${v.toFixed(2)}×`, (v) => save("read", "speed", v))),
       field("Volume", "Every sentence is brought to the same loudness; 50 % is that level, 100 % twice as loud.",
         slider(Math.round((r.volume ?? 0.5) * 100), { min: 10, max: 100, step: 5 }, (v) => `${v} %`, (v) => save("read", "volume", v / 100))),
+      field("Keep the speaker on", "After a reading the speaker stays on, silent, this long, so the next reading starts at once with nothing cut (AirPlay and Bluetooth speakers that have gone to sleep lose the first seconds). Off: it closes at the end; a reading then waits for the speaker to start.",
+        segmented(String(r.keep_output_s ?? 120), [["0", "Off"], ["30", "30 s"], ["120", "2 min"], ["600", "10 min"]], (v) => save("read", "keep_output_s", Number(v)))),
       field("Same take each time", "A sentence sounds the same every time it is read. Off: each read is a new take, so a misread word can come out right on a replay.",
         toggle(r.same_take !== false, (v) => save("read", "same_take", v))),
       field("Language", "Auto works for English, Mandarin and a mix.",

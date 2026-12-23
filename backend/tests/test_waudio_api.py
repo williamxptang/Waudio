@@ -6,8 +6,9 @@ Chrome helper's length-prefixed messages end to end.
 
   python3 backend/tests/test_waudio_api.py
 """
+import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 # needs: node
-import json, os, re, socket, stat, struct, subprocess, sys, tempfile, threading
+import json, os, re, socket, stat, struct, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "backend"))
@@ -17,7 +18,7 @@ from waudio.server.waudio_api import API, COMMANDS, ApiSocket
 from waudio.engine import tts
 from waudio_client import Client
 
-tmp = Path(tempfile.mkdtemp(dir="/tmp"))  # a short path: Unix socket paths are limited to ~100 bytes
+tmp = Path(tempfile.mkdtemp())  # the run's temp folder: short enough for a Unix socket (at most 104 bytes) here too
 voices = tmp / "voices"; voices.mkdir()
 for n in ("en-gb-eleanor", "en-gb-isla"):
     (voices / f"{n}.wav").write_bytes(b"x"); (voices / f"{n}.txt").write_text("words\n")
@@ -101,6 +102,7 @@ hi = ask({"cmd": "hello"})
 assert hi == {"ok": True, "api": API, "app": waudio.NAME, "version": waudio.VERSION, "commands": list(COMMANDS)}, hi
 documented = re.findall(r"^### `([a-z_]+)`$", (ROOT / "docs" / "API.md").read_text(), re.M)
 assert len(documented) >= 1 and sorted(documented) == sorted(COMMANDS), (documented, list(COMMANDS))
+assert COMMANDS
 for cmd in COMMANDS:
     assert ask({"cmd": cmd}).get("error") != "unknown command", cmd
 assert ask({"cmd": "rm -rf"})["error"] == "unknown command" and ask({})["error"] == "unknown command"
@@ -132,7 +134,9 @@ assert st["ok"] and st["voice"] == "en-gb-eleanor" and st["reading"] is False
 assert st["voices"] == [["en-gb-eleanor", "en-GB: Eleanor · woman"], ["en-gb-isla", "en-gb-isla"]], st
 assert ask({"cmd": "voices"}) == {"ok": True, "voice": st["voice"], "voices": st["voices"], "tags": st["tags"]}
 assert ask({"cmd": "personas"}) == {"ok": True, "pace": True, "personas": st["personas"], "moods": [], "ages": ["Young", "Adult", "Old"],
-                                   "persona_ages": st["persona_ages"], "mood_ages": {}} and st["personas"] == [n for n, _ in tts.PERSONA_PRESETS]
+                                   "persona_ages": st["persona_ages"], "mood_ages": {}, "default_age": st["default_age"]} and st["personas"] == [n for n, _ in tts.PERSONA_PRESETS]
+# default_age: the age of a voice with none of its own (no <voice>.age.txt)
+assert not (voices / "en-gb-eleanor.age.txt").exists() and st["default_age"] == tts.voice_age("en-gb-eleanor", voices) and st["default_age"] in st["ages"], st
 assert st["moods"] == []  # no moods.json: no moods
 assert st["pace"] is True  # read parts take "pace": a client checks this before sending it
 # the voices come in voices.json's order, as Settings shows them (not by name)
@@ -156,12 +160,12 @@ for n in ("en-gb-tom", "en-gb-ada"):
     (voices / f"{n}.wav").write_bytes(b"x"); (voices / f"{n}.txt").write_text("words\n")
 labels = (voices / "voices.json").read_text()
 (voices / "voices.json").write_text(json.dumps({"en-gb-isla": "D·[F][British][Isla][Gentle]", "en-gb-tom": "D·[M][British][Tom]",
-                                                 "en-gb-ada": "[F][Elf][Ada]", "en-gb-eleanor": "Eleanor · woman"}))
+                                                 "en-gb-ada": "[F][Robot][Ada]", "en-gb-eleanor": "Eleanor · woman"}))
 v = ask({"cmd": "voices"})
 human = {"race": "human", "age": "Adult"}
 assert v["tags"] == {"en-gb-isla": {"sex": "F", "default": True, "group": "British", "name": "Isla", "mood": "Gentle", "accent": "British", **human},
                      "en-gb-tom": {"sex": "M", "default": True, "group": "British", "name": "Tom", "mood": None, "accent": "British", **human},
-                     "en-gb-ada": {"sex": "F", "default": False, "group": "Elf", "name": "Ada", "mood": None, "accent": "Elf", **human},
+                     "en-gb-ada": {"sex": "F", "default": False, "group": "Robot", "name": "Ada", "mood": None, "accent": "Robot", **human},
                      "en-gb-eleanor": {}}, v["tags"]
 names = lambda **f: [n for n, _ in ask({"cmd": "voices", **f})["voices"]]
 app.cfg["read"]["voice"] = "en-gb-ada"  # the chosen one
@@ -179,20 +183,20 @@ for n in ("en-gb-tom", "en-gb-ada"):
 
 # the parser on labels written by hand: spaces, lower case, empty or missing parts
 for label, want in (("D· [f][British][Rose]", {"sex": "F", "default": True, "group": "British", "name": "Rose", "mood": None}),
-                    (" [m] [Elf] [Tam] [Sly] ", {"sex": "M", "default": False, "group": "Elf", "name": "Tam", "mood": "Sly"}),
-                    ("[Elf][Ada]", {"sex": None, "default": False, "group": "Elf", "name": "Ada", "mood": None}),
+                    (" [m] [Robot] [Tam] [Sly] ", {"sex": "M", "default": False, "group": "Robot", "name": "Tam", "mood": "Sly"}),
+                    ("[Robot][Ada]", {"sex": None, "default": False, "group": "Robot", "name": "Ada", "mood": None}),
                     ("[]", {}), ("D·", {}), ("Rose", {}), ("", {}), ("Serena · woman, warm (Chinese)", {})):
     assert tts.voice_tags(label) == want, (label, tts.voice_tags(label))
 
 # race, accent and age: race from the voice name's prefix (none: human), the accent from the label's group unless
 # that group only names the race, the age from <name>.age.txt (none or an unknown word: Adult)
-for name, label, race, accent in (("high-elf[Lhirena]", "[F][High Elf][Lhirena]", "high-elf", None),
-                                  ("ukar-mukk[Ukaar]", "[M][Uka'r Mukk][Ukaa'r]", "ukar-mukk", None),
-                                  ("clone[Fives]", "[M][Kiwi][Fives][Steady]", "clone", "Kiwi"),
+for name, label, race, accent in (("tin-robot[Elowen]", "[F][Tin Robot][Elowen]", "tin-robot", None),
+                                  ("robo-kin[Borin]", "[M][Rob'o Kin][Bor'in]", "robo-kin", None),
+                                  ("copy[Tomas]", "[M][Kiwi][Tomas][Steady]", "copy", "Kiwi"),
                                   ("human[Agnes]", "[F][Yorkshire][Agnes][Wry]", "human", "Yorkshire"),
                                   ("en-gb-rose", "D·[F][British][Rose]", "human", "British"),
-                                  ("orc[Grokkur]", "[M][Orc][Grokk'ur]", "orc", None),
-                                  ("High_Elf[Ro]", "[F][High Elf][Ro]", "high-elf", None)):
+                                  ("robot[Bolton]", "[M][Robot][Bolt'on]", "robot", None),
+                                  ("Tin_Robot[Ro]", "[F][Tin Robot][Ro]", "tin-robot", None)):
     info = tts.voice_info(name, label, str(voices))
     assert (info["race"], info["accent"], info["age"]) == (race, accent, "Adult"), (name, info)
 assert tts.voice_info("mine-20260101-120000", "", str(voices)) == {} and tts.voice_info("builtin:serena", "Serena · woman", str(voices)) == {}
@@ -334,7 +338,9 @@ app.cfg["read"].update(mood_speed_fixed=True, mood_speed=1.3)  # pace multiplies
 assert ask({"cmd": "read", "parts": [{"text": "a", "persona": "Narrator", "mood": "Sad", "pace": 1.15}]})["ok"]
 assert app.asked[-1] == [("a", None, K + "Sad now. " + L + "Calm.", 1.3 * 1.15)], app.asked[-1]
 del app.cfg["read"]["mood_speed_fixed"], app.cfg["read"]["mood_speed"]
-for edge in tts.PART_SPEED:  # both ends of the range are a pace
+edges = tts.PART_SPEED
+assert edges
+for edge in edges:  # both ends of the range are a pace
     assert ask({"cmd": "read", "parts": [{"text": "a", "persona": "", "pace": edge}]})["ok"] and app.asked[-1] == [("a", None, "", edge)]
 (voices / "personas.json").unlink(); (voices / "en-gb-eleanor.speed.txt").unlink()
 n = len(app.asked)
@@ -391,7 +397,7 @@ const w = ctx.waudio;
 (async () => {
   const out = {};
   await w.hello(); await w.read("Hi.", "en-gb-isla"); await w.read("Hi."); await w.readParts([{ text: "a" }]);
-  await w.stop(); await w.pause(); await w.resume(); await w.status(); await w.voices(); await w.voices({ sex: "F", default: true }); await w.personas();
+  await w.stop(); await w.pause(); await w.resume(); await w.status(); await w.voices(); await w.voices({ sex: "F", default: true }); await w.personas(); await w.ocr("iVBORw0K"); await w.pdf("JVBERi0x", 2);
   out.sent = sent;
   fail = "Specified native messaging host not found."; out.missing = await w.hello();
   fail = "Native host has exited."; out.broken = await w.hello();
@@ -405,7 +411,8 @@ host = f"com.{waudio.NAME.lower()}.read"
 assert out["sent"] == [[host, {"cmd": "hello"}], [host, {"cmd": "read", "text": "Hi.", "voice": "en-gb-isla"}],
                        [host, {"cmd": "read", "text": "Hi.", "voice": ""}], [host, {"cmd": "read", "parts": [{"text": "a"}]}],
                        [host, {"cmd": "stop"}], [host, {"cmd": "pause"}], [host, {"cmd": "resume"}], [host, {"cmd": "status"}], [host, {"cmd": "voices"}],
-                       [host, {"cmd": "voices", "sex": "F", "default": True}], [host, {"cmd": "personas"}]], out["sent"]
+                       [host, {"cmd": "voices", "sex": "F", "default": True}], [host, {"cmd": "personas"}],
+                       [host, {"cmd": "ocr", "image": "iVBORw0K"}], [host, {"cmd": "pdf", "data": "JVBERi0x", "first": 2}]], out["sent"]
 assert sorted({r["cmd"] for _, r in out["sent"]}) == sorted(COMMANDS)  # the JS client covers every command
 assert out["missing"] == {"ok": False, "error": f"{waudio.NAME}'s browser helper isn't installed (packaging/chrome/install.sh)"}, out
 assert out["broken"] == {"ok": False, "error": f"{waudio.NAME}'s browser helper failed: Native host has exited."}, out
@@ -430,14 +437,15 @@ except OSError as e:
     assert "already" in str(e)
 second.close(); assert where.exists() and ask({"cmd": "status"})["ok"]
 # a too-long message gets an answer, and the helper carries on with the next one
-p = subprocess.run([str(helper)], input=struct.pack("=I", 4_000_001) + b"x" * 4_000_001 + frame({"cmd": "status"}),
+too_long = int(re.search(r"^MAX = ([0-9_]+)", helper.read_text(), re.M).group(1)) + 1  # the helper's own limit, and one more
+p = subprocess.run([str(helper)], input=struct.pack("=I", too_long) + b"x" * too_long + frame({"cmd": "status"}),
                    capture_output=True, env=env, timeout=20)
 k = struct.unpack("=I", p.stdout[:4])[0]
 assert json.loads(p.stdout[4:4 + k]) == {"ok": False, "error": "too much text"} and b'"voice"' in p.stdout[4 + k:]
 # an answer Chrome would drop (over 1 MB from a native host) comes as an error instead, and the pipe
 # goes on (real answers are ~10 KB: status, with every voice)
 
-big_dir = Path(tempfile.mkdtemp(dir="/tmp")); big_sock = big_dir / "s.sock"  # short: a socket path is at most 104 bytes
+big_dir = Path(tempfile.mkdtemp()); big_sock = big_dir / "s.sock"  # (a socket path is at most 104 bytes: this one fits)
 srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); srv.bind(str(big_sock)); srv.listen(4); srv.settimeout(20)
 def big_app():
     for answer in ({"ok": True, "blob": "x" * 2_000_000}, {"ok": True, "small": 1}):
@@ -502,4 +510,42 @@ r = subprocess.run(["sh", str(ROOT / "packaging" / "chrome" / "install.sh"), "un
                    env={**os.environ, "HOME": str(home)}, capture_output=True, text=True)
 assert r.returncode == 0, r.stderr
 assert not reg_file.exists() and not (copies / "waudio_native.py").exists() and not (copies / "waudio_client.py").exists()
+# the link (plan 8): {"cmd": "link"} keeps the connection for envelopes both ways, only when the app has links;
+# the helper (waudio_native.py) splits one into pieces Chrome takes (at most 1 MB a message) and back
+from waudio.plugins.link import Links
+where = tmp / "link" / "w.sock"  # a socket of its own (the one above is long gone)
+ApiSocket(app, where.parent).start()
+where = next(where.parent.glob("*.sock"))
+assert ask({"cmd": "link"}, where)["error"] == "unknown command"  # an app with no links: no link
+heard = []
+app.links = Links(lambda env, link: heard.append(env))
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.connect(str(where)); s.settimeout(10)
+s.sendall(b'{"cmd": "link"}\n{"ch": "core", "id": 1, "body": {"cmd": "hello", "assembly": "a1", "parts": ["x.y"]}}\n'
+          b'{"ch": "plugin:x.y", "id": 2, "body": {"hi": 1}}\n')
+f = s.makefile("rb")
+assert json.loads(f.readline()) == {"ok": True}
+for _ in range(100):
+    if heard and app.links.status():
+        break
+    time.sleep(0.05)
+assert heard == [{"ch": "plugin:x.y", "id": 2, "body": {"hi": 1}}], heard
+assert app.links.status() == [{"assembly": "a1", "parts": ["x.y"], "app": None}]
+assert app.links.send("plugin:x.y", {"to": "part"}) == 1
+assert json.loads(f.readline())["body"] == {"to": "part"}
+f.close(); s.close()
+app.links.close()
+del app.links
+sys.path.insert(0, str(ROOT / "packaging" / "chrome"))
+import io, waudio_native
+buf = io.BytesIO()
+waudio_native.Out(buf).write({"ch": "plugin:x.y", "id": "w9", "body": {"big": "z" * 1_200_000}})
+frames, raw = [], buf.getvalue()
+while raw:
+    n = struct.unpack("<I", raw[:4])[0]; frames.append(json.loads(raw[4:4 + n])); raw = raw[4 + n:]
+assert len(frames) == 4 and all(len(json.dumps(x)) < 1024 * 1024 for x in frames), [len(json.dumps(x)) for x in frames]
+assert [(x["part"], x["of"]) for x in frames] == [(i, 4) for i in range(4)]
+assert json.loads("".join(x["chunk"] for x in frames))["body"]["big"] == "z" * 1_200_000
+buf = io.BytesIO()
+waudio_native.Out(buf).write({"ch": "plugin:x.y", "id": "w10", "body": {"small": 1}})  # a small one: whole
+assert json.loads(buf.getvalue()[4:]) == {"ch": "plugin:x.y", "id": "w10", "body": {"small": 1}}
 print("waudio api checks: ok")
