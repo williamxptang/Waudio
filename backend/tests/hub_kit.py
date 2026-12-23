@@ -21,6 +21,10 @@ from waudio.modelserver.supervisor import Supervisor
 from waudio.hub.server import Hub
 
 stops = []
+# The stand-in model server's machine name, never this machine's own: a rented Mac's is longer than the 40 characters the
+# pages show (they then say "Model server"), so a check of the name would depend on where it runs.
+SERVER_HOST, SERVER_SHOWN = "standin-box.local", "standin-box"
+socket.gethostname = lambda: SERVER_HOST
 
 
 # --- the model server: a real model server with stand-in engines, behind a recording relay ---

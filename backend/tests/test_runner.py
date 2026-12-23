@@ -302,9 +302,9 @@ def waits_with(env, code):
 
 @check
 def a_slow_machine_waits_longer_and_skips_real_time_checks_out_loud():
-    """WAUDIO_TEST_SLOW=3: a wait of 0.1 s still sees a thing that takes 0.2 s; without it, it doesn't; and each
+    """WAUDIO_TEST_SLOW=3: a wait of 1 s still sees a thing that takes 2 s; without it, it doesn't; and each
     fast file gets 3 times the time. WAUDIO_NO_REALTIME: realtime() is False and says what it skipped; unset, it is True and silent."""
-    late = "import time\nt = time.monotonic()\ntry:\n    wait_until(lambda: time.monotonic() - t > 0.2, timeout=0.1); print('saw it')\nexcept AssertionError: print('gave up')\n"
+    late = "import time\nt = time.monotonic()\ntry:\n    wait_until(lambda: time.monotonic() - t > 2, timeout=1); print('saw it')\nexcept AssertionError: print('gave up')\n"
     assert waits_with({"WAUDIO_TEST_SLOW": "3"}, late).strip() == "saw it"
     assert waits_with({}, late).strip() == "gave up"
     limit = "import run\nprint(run.fast_limit() / run.FAST_LIMIT_S)"

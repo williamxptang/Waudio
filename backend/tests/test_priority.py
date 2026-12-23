@@ -5,6 +5,7 @@ macOS (the speaker's and a model worker's threads do), and a model worker keeps 
   python3 backend/tests/test_priority.py
 """
 import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
+from waits import SLOW
 import ctypes, sys, threading
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -86,7 +87,7 @@ def the_speaker_thread_runs_at_user_interactive_priority():
         seen.append(qos_here()); return Speaker()
     p = Player(16000, on_done=lambda *a: done.set(), stream_factory=make)
     p.add(0, np.zeros(800, np.float32)); p.finish()
-    assert done.wait(5) and seen == [priority.QOS_USER_INTERACTIVE], seen
+    assert done.wait(5 * SLOW) and seen == [priority.QOS_USER_INTERACTIVE], seen
 
 
 def a_model_worker_wires_what_it_loaded_and_runs_urgently():

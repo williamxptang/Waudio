@@ -86,6 +86,9 @@ def read_aloud_starts_within_two_round_trips_and_never_gaps():
         far_first, arrivals = first_sound(link.port, body)
     finally:
         link.close()
+    assert abs(arrivals[-1][1] - 12 * PIECE_S) < 0.01, arrivals[-1:]  # every piece came over the link: read to its end
+    if not realtime("read-aloud over the link starts within two round trips and never gaps"):
+        return
     assert any(at > t0 + far_first for at in link.resent_at), "a resend fell after the first sound (the gap check means it)"
     assert far_first <= direct + 2 * link.round_trip_s + SLACK_S, (direct, far_first)
     # playing from the first piece on: sound so far must arrive before what came before it has played

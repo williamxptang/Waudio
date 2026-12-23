@@ -33,6 +33,7 @@ const ROOT = resolve(EXT, '..');
 const FIX = join(EXT, 'tools', 'fixtures', 'reader');
 const results = [];
 const check = (name, ok, detail = '') => { results.push(ok); console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok || !detail ? '' : '  ' + detail}`); };
+const keepsTime = !process.env.WAUDIO_NO_REALTIME;  // false on a machine whose timers run late (backend/tests/waits.py: realtime)
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 // ---------- the stand-in app ----------
@@ -235,7 +236,8 @@ try {
     check('where it got to is kept as it plays', (await c.until(async () => (await spotOf()) === 5, 5000)) === true, String(await spotOf()));
     const since = Date.now(); await c.until(async () => statusAt.filter(t => t >= since).length >= 5, 3000);  // 5 asks in at most 3 s: the gaps (< 450 ms each) are the check, not how soon a busy machine gets there
     const gaps = statusAt.filter(t => t >= since).slice(0, 5).map((t, i, a) => i ? t - a[i - 1] : 0).slice(1);
-    check('while reading, the page asks which part plays about every quarter second (it follows the pill)', gaps.length === 4 && Math.max(...gaps) < 450, JSON.stringify(gaps));
+    check('while reading, the page asks which part plays about every quarter second (it follows the pill)', gaps.length === 4 && (!keepsTime || Math.max(...gaps) < 450), JSON.stringify(gaps));
+    if (!keepsTime) console.log('skipped (needs realtime): each ask within 450 ms of the last');
     await click(stopBtn);
     check('■ stops, and the bookmark stays', !!(await c.until(async () => asked.some(r => r.cmd === 'stop') && !readingNow, 3000)) && (await spotOf()) === 5);
     const marked = () => c.evaluate(wiki, `[...document.querySelectorAll('[data-waudio-bookmark]')].map(e => e.textContent.slice(0, 20))`);

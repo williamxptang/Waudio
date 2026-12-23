@@ -8,6 +8,7 @@ on the real worker), memory and the Chrome bridge (machine state). Each check bu
   python3 backend/tests/test_checks.py
 """
 import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
+from waits import SLOW
 import json, os, shutil, stat, struct, sys, tempfile, threading
 from pathlib import Path
 import numpy as np
@@ -186,7 +187,7 @@ def the_microphone_check_and_a_dictation_never_overlap():
         inside.set(); go_on.wait(5); return ("Test Mic", 0.3)
     microphone.probe = slow_probe
     t = threading.Thread(target=lambda: checks.check_microphone(a)); t.start()
-    assert inside.wait(5)
+    assert inside.wait(5 * SLOW)
     a._start()                                                               # a dictation while the check listens
     assert not started and "Checking the microphone" in a.notice[0]
     go_on.set(); t.join(5)

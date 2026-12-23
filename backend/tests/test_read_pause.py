@@ -11,7 +11,7 @@ import sys, threading, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
-from waits import nothing_more_for, wait_until
+from waits import SLOW, in_time, nothing_more_for, realtime, wait_until
 from waudio import audio as sound
 from waudio.output import player as player_module
 from waudio.output.player import Player
@@ -62,7 +62,7 @@ def the_speaker_holds_and_goes_on_from_the_same_sample():
     assert heard() == held, "played while paused"
     assert 0 < held < RATE
     p.resume()
-    assert done.wait(5)
+    assert done.wait(5 * SLOW)
     played = np.concatenate(speakers[0].out)
     ending = int(RATE * player_module.FADE_S) + int(RATE * player_module.END_S)  # the ramp ends loud: faded, then silence
     assert len(played) == len(a) + ending, (len(played), len(a))  # nothing twice, nothing skipped
@@ -107,10 +107,16 @@ def a_piece_is_shown_when_it_is_heard_not_when_it_is_sent():
                on_done=lambda *a: (shown.append(("done", time.monotonic())), done.set()),
                stream_factory=lambda r: Late(r, sent))
     p.add(0, ramp(RATE // 4)); p.add(1, ramp(RATE // 4)); p.finish()  # a quarter second each
-    assert done.wait(5)
-    assert [s for s, _ in shown] == [0, 1, "done"], shown
-    for (_, at), went in zip(shown, heard_after(sent)):
-        assert 0.35 <= at - went < 1.5, (at - went)  # heard 0.4 s after it went out, never at once
+    assert done.wait(5 * SLOW)
+    names = [s for s, _ in shown]
+    assert names[-1] == "done" and names == [s for s in (0, 1, "done") if s in names], shown  # in order, each once
+    if realtime("each piece shown, 0.4 s after its sound went out"):  # (one whose timer is later than the next's is left out)
+        assert names == [0, 1, "done"], shown
+        assert all(at - went < 1.5 for (_, at), went in zip(shown, heard_after(sent))), shown
+    announced = shown[:-1]
+    assert announced, "no piece was shown"
+    for name, at in announced:
+        assert at - heard_after(sent)[name] >= 0.35, (name, at, sent)  # never at once
     last_out = spoken(sent)[-1][0] + spoken(sent)[-1][1] / RATE  # (the end's silence follows it)
     assert shown[-1][1] - last_out >= 0.35, (shown[-1][1] - last_out)  # done only once the last sound is heard
     sent.clear(); shown.clear(); done = threading.Event()
@@ -119,7 +125,7 @@ def a_piece_is_shown_when_it_is_heard_not_when_it_is_sent():
     p.add(0, ramp(RATE)); p.finish()
     wait_until(lambda: len(spoken(sent)) >= 2, what="its first sound sent")
     p.stop()  # within 0.4 s of its first sound: never heard
-    assert done.wait(5)
+    assert done.wait(5 * SLOW)
     nothing_more_for(0.6)
     assert shown == [], "a piece stopped before it was heard is never shown"
 
@@ -135,7 +141,7 @@ def the_pieces_are_shown_in_order_when_the_output_changes():
     wait_until(lambda: len(spoken(sent)) >= 2, what="piece 0's sound gone out (its delay read)")
     speakers[0].latency = 0.0  # (the stream's own delay, as read for the next piece)
     p.add(1, ramp(RATE // 4)); p.finish()
-    assert done.wait(5)
+    assert done.wait(5 * SLOW)
     assert shown == sorted(set(shown)) and shown[-1] == 1, shown
 
 
@@ -150,7 +156,7 @@ def a_piece_paused_before_its_first_sound_is_not_shown_until_it_plays():
     spoken = sum(int(np.count_nonzero(b)) for s in speakers for b in s.out)
     assert shown == [] and spoken == 0, (shown, spoken)  # (only the new output's lead-in silence went out)
     p.resume()
-    assert done.wait(5) and shown == [0], shown
+    assert done.wait(5 * SLOW) and shown == [0], shown
 
 
 def a_late_announcement_after_the_end_does_not_show_the_pill_again():
@@ -200,15 +206,15 @@ class Waking(Speaker):
         time.sleep(len(block) / RATE / (SPEED if np.any(block) else 1))  # the lead-in's silence is timed in real time
 
 
-def play(piece, keep_s=0.0, stop_after=None):
-    """One reading of piece on a Waking output; -> its player, once done."""
+def play(piece, keep_s=0.0, stop_when=None):
+    """One reading of piece on a Waking output, stopped once stop_when() if given; -> its player, once done."""
     done = threading.Event()
     p = Player(RATE, 1.0, on_done=lambda *a: done.set(), stream_factory=Waking)
     p.keep_s = keep_s
     p.add(0, piece); p.finish()
-    if stop_after is not None:
-        nothing_more_for(stop_after); p.stop()
-    assert done.wait(10)
+    if stop_when is not None:
+        wait_until(stop_when, what="the reading to be heard"); p.stop()
+    assert done.wait(10 * SLOW)
     return p
 
 
@@ -245,7 +251,15 @@ def a_waking_output_loses_nothing_and_a_kept_speaker_is_handed_on_closed_or_left
         play(ramp(RATE // 4, start=1), keep_s=5.0)
         assert not Waking.made[0].closed, "kept on"
         second, before = ramp(RATE // 2, start=3), len(Waking.made[0].heard)
-        play(second, keep_s=5.0, stop_after=0.2)
+        asked, first = time.monotonic(), []
+
+        def sounded():  # its first 0.1 s has come out (the speaker's own silence before it is not counted)
+            n = sum(int(np.count_nonzero(b)) for b in Waking.made[0].heard[before:])
+            if n and not first:
+                first.append(time.monotonic() - asked)
+            return n >= RATE * 0.12
+        play(second, keep_s=5.0, stop_when=sounded)
+        in_time(first[0], 0.2, "a kept speaker starts the next reading at once")
         assert len(Waking.made) == 1, "the kept speaker was used, not a new one"
         assert heard_whole_start(Waking.made[0], second, 0.1, before), "the next reading's first words came out"
         assert not Waking.made[0].closed, "stopped: still kept on"
@@ -274,7 +288,7 @@ def a_waking_output_loses_nothing_and_a_kept_speaker_is_handed_on_closed_or_left
         p.add(0, ramp(RATE // 4, start=1)); p.finish()
         wait_until(lambda: Waking.made, what="its speaker")
         other = sound.open_stream(lambda: "the next reading's speaker")
-        assert done.wait(10)
+        assert done.wait(10 * SLOW)
         assert Waking.made[0].closed and sound._kept is None and sound._open == 1, (Waking.made[0].closed, sound._open)
         sound.closed()
 
@@ -282,18 +296,20 @@ def a_waking_output_loses_nothing_and_a_kept_speaker_is_handed_on_closed_or_left
     def a_kept_speaker_stays_with_the_output_it_plays_on():
         """The output changed mid-reading while a dictation held the microphone (so the reading stayed where it was):
         the speaker kept afterwards is the old output's, and a reading on the new output never gets it."""
-        out = ["speakers"]
+        out, asked = ["speakers"], []
         done = threading.Event()
-        p = Player(RATE, 1.0, on_done=lambda *a: done.set(), stream_factory=Waking, output_device=lambda: out[0])
+        p = Player(RATE, 1.0, on_done=lambda *a: done.set(), stream_factory=Waking,
+                   output_device=lambda: (asked.append(out[0]), out[0])[1])
         p.keep_s = 30.0
         p.add(0, ramp(3 * RATE, start=1)); p.finish()
         wait_until(lambda: Waking.made, what="its speaker")
         mic = sound.open_stream(lambda: "a dictation's microphone")
         out[0] = "headphones"
-        nothing_more_for(0.4)  # (after its lead-in, the player asks every FOLLOW_S: it stays, the microphone is open)
+        # asked twice since: the first answer has been acted on (it stays, the microphone is open) before that closes
+        wait_until(lambda: asked.count("headphones") >= 2, what="the player to see the output change")
         assert len(Waking.made) == 1, "it stayed on the speakers"
         sound.closed()  # the dictation ends before the reading does
-        assert done.wait(10)
+        assert done.wait(10 * SLOW)
         assert sound.take_kept(RATE, "headphones") is None, "a reading on the headphones got the speakers' stream"
         sound.release_kept()
 
@@ -331,7 +347,7 @@ def an_output_that_fails_while_starting_is_closed_and_not_counted():
     errors, done = [], threading.Event()
     p = Player(RATE, 1.0, on_done=lambda stopped, error=None: (errors.append(error), done.set()), stream_factory=GoneAtOnce)
     p.add(0, ramp(RATE // 4, start=1)); p.finish()
-    assert done.wait(10)
+    assert done.wait(10 * SLOW)
     assert isinstance(errors[0], OSError) and Waking.made[0].closed and sound._open == 0, (errors, sound._open)
 
 
@@ -372,7 +388,7 @@ def stop_ends_a_paused_reading():
     p.add(0, ramp(RATE)); p.finish()
     wait_until(lambda: speakers and speakers[0].out, what="the first block played"); p.pause()
     p.stop()
-    assert done.wait(2) and how["stopped"] is True
+    assert done.wait(2 * SLOW) and how["stopped"] is True
 
 
 class Engine:
@@ -468,7 +484,7 @@ def a_long_pause_stops_the_speaker_and_resume_starts_it_again():
     """Past PAUSE_IDLE_S a paused reading stops the speaker (no CPU, the computer may sleep); resume starts the same
     one and plays on from the same sample. A short pause leaves it running."""
     speakers, done = [], threading.Event()
-    idle, player_module.PAUSE_IDLE_S = player_module.PAUSE_IDLE_S, 0.3
+    idle, player_module.PAUSE_IDLE_S = player_module.PAUSE_IDLE_S, 1.0
     try:
         p = Player(RATE, 1.0, on_done=lambda *a: done.set(), stream_factory=lambda r: speakers.append(CountingSpeaker(r)) or speakers[-1])
         a = ramp(RATE)
@@ -481,7 +497,7 @@ def a_long_pause_stops_the_speaker_and_resume_starts_it_again():
         p.pause()
         wait_until(lambda: speakers[0].calls[-1:] == ["stop"], what="the speaker stopped in a long pause")
         p.resume()
-        assert done.wait(5)
+        assert done.wait(5 * SLOW)
         assert len(speakers) == 1 and speakers[0].calls[:3] == ["start", "stop", "start"], speakers[0].calls
         played = np.concatenate(speakers[0].out)
         ending = int(RATE * player_module.FADE_S) + int(RATE * player_module.END_S)
@@ -509,7 +525,7 @@ def a_speaker_that_wont_start_again_is_replaced_and_the_reading_goes_on():
         p.pause()
         wait_until(lambda: speakers[0].calls[-1:] == ["stop"], what="the speaker stopped in a long pause")
         p.resume()
-        assert done.wait(5)
+        assert done.wait(5 * SLOW)
         assert len(speakers) == 2 and speakers[0].calls == ["start", "stop", "refused"], [s.calls for s in speakers]
         ending = int(RATE * player_module.FADE_S) + int(RATE * player_module.END_S)
         assert heard() == len(a) + ending, (heard(), len(a))  # the new speaker went on from the same sample

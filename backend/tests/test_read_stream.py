@@ -17,7 +17,7 @@ from waudio.engine import tts
 from waudio.output import player as playback
 from waudio.output.player import Player
 from waudio.reader import Reader
-from waits import realtime
+from waits import SLOW, realtime
 
 RATE = 1000          # samples per second: a small rate keeps the fakes cheap; time is real
 SPEED = 1.3          # the fake model makes speech this many times faster than it plays
@@ -78,7 +78,7 @@ def read(streams, texts, model=None):
     r = Reader({"volume": 0.5, "model": "fake"}, player_factory=player, engine=model or SlowModel(streams))
     t = time.monotonic()
     r.read_parts([(x, None, None) if isinstance(x, str) else x for x in texts])
-    assert done.wait(20), "the reading never ended"
+    assert done.wait(20 * SLOW), "the reading never ended"
     return device.starts, shown, time.monotonic() - t
 
 
@@ -103,7 +103,7 @@ def chunks_of_one_piece_play_as_one():
     for i, s in ((0, 0.1), (0, 0.1), (1, 0.1)):
         p.add(i, voice(s))
     p.finish()
-    assert done.wait(5) and shown == [0, 1]
+    assert done.wait(5 * SLOW) and shown == [0, 1]
     ending = int(RATE * playback.FADE_S) + int(RATE * playback.END_S)  # the voice stops loud: faded, then silence
     assert sum(n for _, n in device[0].starts) == 3 * len(voice(0.1)) + ending
 
@@ -247,7 +247,7 @@ def no_chunk_of_a_stopped_reading_reaches_the_player():
                player_factory=lambda rate, volume, on_piece=None, on_done=None:
                    Watched(rate, volume, on_piece=on_piece, on_done=on_done, stream_factory=Device))
     r.read_parts([("long", None, None)])
-    assert first.wait(5)
+    assert first.wait(5 * SLOW)
     r.stop(); stopped = time.monotonic()
     time.sleep(2.4 / SPEED)                                        # the model carries on to the end
     assert added and all(t < stopped for t in added), (len(added), [t - stopped for t in added])
@@ -264,7 +264,7 @@ def the_player_notes_when_it_runs_dry():
             p = Player(RATE, 0.5, on_done=lambda *a: done.set(), stream_factory=Device)
             p.add(0, voice(0.2)); p.add(1, voice(0.2))
             time.sleep(0.2 + gap); p.add(2, voice(0.2)); p.finish()
-            assert done.wait(5)
+            assert done.wait(5 * SLOW)
         finally:
             logging.getLogger("waudio").removeHandler(h)
         assert any("waited" in m for m in notes) == logged, (gap, notes)

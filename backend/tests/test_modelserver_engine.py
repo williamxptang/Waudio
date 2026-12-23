@@ -51,6 +51,10 @@ def pids(pidfile):
     raise AssertionError(f"the stand-in never wrote {pidfile}")
 
 
+def exits(e):
+    waits.wait_until(lambda: e.proc.poll() is not None, what="the stand-in to exit")
+
+
 def alive(p):
     try:
         return psutil.Process(p).status() != psutil.STATUS_ZOMBIE
@@ -112,7 +116,7 @@ def a_crash_mid_run_is_seen_at_the_next_check():
     cfg, e, pf = engine("--crash-after", "0.5")
     assert e.start() == "ready", e.reason
     ps = pids(pf)
-    time.sleep(0.8)
+    exits(e)
     t = time.monotonic()
     assert e.check() == "failed"
     in_time(time.monotonic() - t, 1.0, "within a second")
@@ -136,7 +140,7 @@ def a_crash_in_the_middle_of_a_request_is_seen():
             answer["error"] = type(x).__name__
     t = threading.Thread(target=ask)
     t.start()
-    time.sleep(0.6)  # the request is in flight when the engine dies
+    exits(e)  # with the request in flight
     assert e.check() == "failed" and "exit code 3" in e.reason, (e.state, e.reason)
     t.join(5)
     assert "error" in answer, answer  # the caller learns its request died, it doesn't hang
@@ -147,7 +151,7 @@ def a_wedged_health_check_fails_after_its_count_and_is_stopped():
     cfg, e, pf = engine("--deaf-after", "0.3", "--child")
     assert e.start() == "ready", e.reason
     ps = pids(pf)
-    time.sleep(0.5)
+    waits.wait_until(lambda: not e._health()[0], what="the stand-in to go deaf")
     t = time.monotonic()
     states = [e.check() for _ in range(cfg.health_failures)]
     assert states[-1] == "failed" and all(x == "ready" for x in states[:-1]), states
@@ -218,7 +222,7 @@ def a_failing_engine_says_failed_while_it_is_still_being_ended():
     assert e.start() == "ready", e.reason
     ps = pids(pf)
     assert len(ps) == 3
-    time.sleep(0.6)  # the leader has exited; its children live on
+    exits(e)  # the leader; its children live on
     t = threading.Thread(target=e.check)
     t.start()
     time.sleep(0.5)
@@ -235,7 +239,7 @@ def a_reply_that_never_ends_is_cut_off_at_its_time_limit():
     cfg, e, pf = engine("--trickle-after", "0.2")
     assert e.start() == "ready", e.reason
     ps = pids(pf)
-    time.sleep(0.4)
+    waits.wait_until(lambda: not e._health()[0], what="the stand-in to trickle")
     took = []
     for _ in range(cfg.health_failures):
         t = time.monotonic()
@@ -247,13 +251,13 @@ def a_reply_that_never_ends_is_cut_off_at_its_time_limit():
 
 
 def an_engine_says_unloading_while_it_frees_its_memory():
-    cfg, e, pf = engine("--unload-s", "0.8")
+    cfg, e, pf = engine("--unload-s", "2", unload_timeout_s=15)  # wide: a slow machine's delay isn't the engine's
     assert e.start() == "ready", e.reason
     t = threading.Thread(target=e.unload)
     t.start()
     time.sleep(0.3)
     mid = e.state
-    t.join(5)
+    t.join(20)
     assert mid == "unloading" and e.state == "unloaded", (mid, e.state)
     e.stop()
 

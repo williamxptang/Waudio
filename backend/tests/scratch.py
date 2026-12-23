@@ -3,7 +3,7 @@ test run's folder too (testscratch: /tmp/ts/waudio/<run>), never in the system t
 run that started this file) the run's folder is already set. A single file takes no test slot. And whatever the check
 runs sends what it sends to the Trash to the run's own Trash folder (a stand-in `trash` first on PATH), never the
 owner's.
-Every check also runs behind the test kit's network guard (harness/network_guard.py, set up by harness_settings.py): a call
+Every check also runs behind the test kit's network guard, where the kit's harness is there (not in this copy): a call
 to another machine raises NetworkRefused (an OSError), this machine's own addresses stay open. A check that swallowed
 such a call still fails, at its end (`swallowed_calls`). WAUDIO_ALLOW_NETWORK=1 lifts the guard for a deliberate
 live run (run.py --all sets it for the real-model runs); a check that makes a refused call on purpose, to see it
@@ -18,9 +18,9 @@ from project import PROJECT  # noqa: F401 (scratch.PROJECT, as checks use it)
 try:  # the harness's facts first, before any of its modules is imported
     import harness_settings  # noqa: F401
     from harness import network_guard
-except ModuleNotFoundError as missing:  # only the public copy leaves the harness out (publish/export.py); here
-    if missing.name not in ("harness", "harness_settings"):  # (here test_testkit_pin.py fails on a harness file gone,
-        raise  # and test_scratch_network.py when the guard is off)
+except ModuleNotFoundError as missing:  # not in this copy
+    if missing.name not in ("harness", "harness_settings"):
+        raise
     network_guard = None
 
 

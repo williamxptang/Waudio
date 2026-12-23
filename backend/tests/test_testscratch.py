@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The test scratch kit (testscratch.py, vendored as it is from the owner's shared kit: its self-test, adapted): a run's
+"""The test scratch kit (testscratch.py, vendored as it is from the test kit: its self-test, adapted): a run's
 short folder, which temp files and sockets land in; the sweep (on by the owner's word, 2026-12-11) removes finished
 runs and keeps live ones and the newest failed one, and with it off nothing is removed; one full suite at a time on
 this machine, a killed one freeing the slot; bytes
@@ -24,7 +24,7 @@ sys.path.insert(0, str(HERE))
 import testscratch as ts  # noqa: E402
 from project import PROJECT  # noqa: E402
 
-# the self-test's own project names, this project's only (the owner's other projects run the kit's self-test too: a sweep
+# the self-test's own project names, this project's only (another project may run the kit's self-test too: a sweep
 # here never touches their runs) and its own gate file
 A, B, C = (f"{PROJECT}-st-{x}" for x in "abc")
 GATE = ts.ROOT / f"{PROJECT}-st-gate.lock"

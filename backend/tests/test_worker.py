@@ -13,7 +13,7 @@ import scratch  # first: run on its own too, its temp files go to a test run's f
 import os, subprocess, sys, tempfile, threading, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from waits import wait_until
+from waits import SLOW, wait_until
 import numpy as np
 import psutil
 from waudio.worker import client, protocol
@@ -526,7 +526,7 @@ def what_isnt_a_message_ends_the_worker_either_way():
         head = json.dumps({"op": "call", "id": 1, "method": "echo", "args": {}, "arrays": [{"dtype": "<f4"}]}).encode()
         p.stdin.write(struct.pack(">I", len(head)) + head)
         p.stdin.flush()
-        assert p.wait(5) == 0
+        assert p.wait(5 * SLOW) == 0
     finally:
         p.kill()
         p.wait()

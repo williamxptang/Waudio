@@ -10,7 +10,7 @@ process it started.
 """
 import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 import os, sys, threading, time
-from waits import in_time
+from waits import SLOW, in_time
 from pathlib import Path
 from modelserver_kit import HERE, SCRATCH, http_engine, made, setup, timed, wait_for
 import psutil
@@ -30,7 +30,7 @@ def a_stop_before_the_start_wins():
     got = {}
     t = threading.Thread(target=lambda: got.update(r=sup.ensure("a")))
     t.start()
-    assert reserved.wait(5)
+    assert reserved.wait(5 * SLOW)
     sup.stop("a")
     go.set()
     t.join(10)

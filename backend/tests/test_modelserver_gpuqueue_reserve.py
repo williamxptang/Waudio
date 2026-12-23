@@ -7,10 +7,11 @@ restart (no GPU engine started at boot meanwhile); letting go, or the time runni
   python3 backend/tests/test_modelserver_gpuqueue_reserve.py
 """
 import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
-import logging, threading, time
+import logging, time
 from modelserver_kit import SCRATCH, timed, wait_for
-from gpuqueue_kit import call, chat, server, stop_all
+from gpuqueue_kit import call, chat, server, start, stop_all
 from speech_kit import wav_clip
+from waits import nothing_more_for
 from waudio.modelserver import config, speech
 from waudio.modelserver.front import STATE_HEADER
 
@@ -35,26 +36,27 @@ def while_the_owner_keeps_the_gpu_free_gpu_calls_are_told_at_once():
 
 
 def a_running_call_ends_before_the_card_is_emptied():
-    d = server(("--answer-s", "1.5"), gpu_free_after_s=-1)
+    d = server(held=True, gpu_free_after_s=-1)
     p = d["port"]
-    out = {}
-    th = threading.Thread(target=lambda: out.setdefault("r", chat(p, "Long answer.")), daemon=True)
-    th.start()
-    time.sleep(0.4)
+    th = start(d, lambda: chat(p, "Long answer."))
+    assert wait_for(lambda: d["sup"].queue.snapshot()["0"]["running"].get("llm"), within=5)
     assert call(p, "POST", "/gpu", {"reserve": True})["status"] == 200
     pin = call(p, "POST", "/gpu", {"pin": "llm"})  # the LLM is still on the card, answering: no pin keeps it there
     assert pin["status"] == 409 and b"keeps the GPU free" in pin["body"], pin
+    nothing_more_for(1.0)
+    assert th.got is None and d["sup"].engines["llm"].state == "ready", "the running call keeps its engine"
+    d["let_go"]()
     th.join(10)
-    assert out["r"]["status"] == 200, out  # never cut
+    assert th.got["status"] == 200, th.got  # never cut
     assert wait_for(lambda: d["sup"].engines["llm"].state == "stopped", within=4)
 
 
 def a_timed_reservation_ends_by_itself():
     d = server(gpu_free_after_s=-1)
     p = d["port"]
-    assert call(p, "POST", "/gpu", {"reserve": 1})["status"] == 200
+    assert call(p, "POST", "/gpu", {"reserve": 2})["status"] == 200
     assert chat(p, "Not yet.")["status"] == 503
-    time.sleep(1.3)
+    time.sleep(2.3)
     assert chat(p, "Now.")["status"] == 200
     assert d["sup"].queue.snapshot()["0"]["reserved_until"] is None
 

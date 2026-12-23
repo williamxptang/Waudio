@@ -10,9 +10,10 @@ sleeping LLM's own cases: test_modelserver_gpuqueue_sleep.py).
   python3 backend/tests/test_modelserver_gpuqueue_failures.py
 """
 import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
-import http.client, json, threading, time
+import http.client, json, time
 from modelserver_kit import timed, wait_for
-from gpuqueue_kit import call, chat, read, server, stop_all
+from gpuqueue_kit import call, chat, read, server, start, stop_all
+from waits import SLOW, in_time
 
 
 
@@ -38,23 +39,23 @@ def an_engine_that_fails_is_told_at_once_within_its_retry_gap():
     assert first["status"] == 503 and "failed" in json.loads(first["body"])["error"]["message"], first["body"]
     t = time.monotonic()
     again = read(p, "Try again.")
-    assert again["status"] == 503 and time.monotonic() - t < 0.5, (again["status"], time.monotonic() - t)
+    took = time.monotonic() - t
+    assert again["status"] == 503, again["status"]
+    in_time(took, 0.5, "a failed engine asked for again is told at once")
     assert "failed" in json.loads(again["body"])["error"]["message"]
     assert int(again["headers"]["retry-after"]) >= 1
 
 
 def a_server_that_stops_answers_the_waiting_call():
-    d = server(("--answer-s", "3.0"))
+    d = server(held=True)
     p = d["port"]
-    threading.Thread(target=lambda: chat(p, "running"), daemon=True).start()
-    time.sleep(0.2)
-    got = {}
-    waiter = threading.Thread(target=lambda: got.update(read(p, "Waiting.")), daemon=True)
-    waiter.start()
+    start(d, lambda: chat(p, "running"))
+    waiter = start(d, lambda: read(p, "Waiting."))
     assert wait_for(lambda: d["sup"].queue.snapshot()["0"]["waiting"], within=2)
     d["sup"].abort.set()  # the server is stopping (its stop sets this first)
-    waiter.join(5)
-    assert got.get("status") == 503 and "stopping" in json.loads(got["body"])["error"]["message"], got
+    waiter.join(5 * SLOW)
+    got = waiter.got
+    assert got and got["status"] == 503 and "stopping" in json.loads(got["body"])["error"]["message"], got
     d["stop"].set()
 
 

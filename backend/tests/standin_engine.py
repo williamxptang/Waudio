@@ -36,6 +36,8 @@ the real ones on the model server — llama-server (`/health` answers 503 while 
                        caller hangs up before its answer is complete ("caller gone")
   --answer-s S         a non-streamed chat answer takes S seconds (a long generation; a caller that hangs up meanwhile
                        is noticed, as llama-server does)
+  --answer-when PATH   a non-streamed chat answer is held until PATH exists (the check says when: no race with a slow
+                       machine), for as long as that takes; a caller that hangs up meanwhile is noticed too
   --stream-n N         a streamed chat answer has N pieces (default 5), --stream-gap S apart (default 0.05)
   --cut-body           a non-streamed chat answer promises 1000 bytes, sends 100 and hangs up (an engine dying
                        mid-answer)
@@ -98,6 +100,7 @@ a.add_argument("--pidfile")
 a.add_argument("-m", "--model")  # a model file, as llama-server takes it (only its name is read: the modes' names)
 a.add_argument("--record")
 a.add_argument("--answer-s", type=float, default=0.0)
+a.add_argument("--answer-when")
 a.add_argument("--stream-n", type=int, default=5)
 a.add_argument("--stream-gap", type=float, default=0.05)
 a.add_argument("--cut-body", action="store_true")
@@ -272,7 +275,7 @@ class H(BaseHTTPRequestHandler):
             self.connection.shutdown(socket.SHUT_RDWR)
             return
         end = time.monotonic() + args.answer_s
-        while time.monotonic() < end:
+        while time.monotonic() < end or (args.answer_when and not os.path.exists(args.answer_when)):
             if self.caller_gone():
                 record(event="caller gone", path=self.path)
                 self.close_connection = True

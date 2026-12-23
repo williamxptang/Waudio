@@ -16,7 +16,7 @@ import sys, threading, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import numpy as np
-from waits import wait_until
+from waits import SLOW, wait_until
 from waudio import audio, checks
 from waudio import platforms as osd
 from waudio.input import microphone
@@ -118,7 +118,7 @@ def the_microphone_test_reads_the_devices_again():
 def read_aloud_plays_on_the_new_device():
     sd = fresh(); sd.changed = True
     p, done, result = play()
-    assert done.wait(5) and result["error"] is None and sd.inits == 1, result
+    assert done.wait(5 * SLOW) and result["error"] is None and sd.inits == 1, result
     assert audio._open == 0
 
 
@@ -131,7 +131,7 @@ def dictating_never_cuts_off_a_reading():
     r = microphone.Recorder(); r.start()
     assert sd.inits == before and not any(s.killed for s in sd.streams), (sd.inits, before)
     r.stop()
-    assert done.wait(5) and result["error"] is None, result
+    assert done.wait(5 * SLOW) and result["error"] is None, result
 
 
 def a_reading_never_cuts_off_dictation():
@@ -141,7 +141,7 @@ def a_reading_never_cuts_off_dictation():
     before = sd.inits
     sd.changed = True
     p, done, result = play()
-    assert done.wait(5) and isinstance(result["error"], PortAudioError) and sd.inits == before, (result, sd.inits, before)
+    assert done.wait(5 * SLOW) and isinstance(result["error"], PortAudioError) and sd.inits == before, (result, sd.inits, before)
     assert not any(s.killed for s in sd.streams)
     r.stop()
     assert audio._open == 0
@@ -150,7 +150,7 @@ def a_reading_never_cuts_off_dictation():
 def a_speaker_that_failed_to_start_is_closed():
     sd = fresh(); Stream.fail_start = True
     p, done, result = play()
-    assert done.wait(5) and result["error"] is None, result
+    assert done.wait(5 * SLOW) and result["error"] is None, result
     assert len(sd.streams) == 2 and sd.streams[0].closed, [s.closed for s in sd.streams]  # the failed one too
 
 
@@ -164,7 +164,7 @@ def the_microphone_test_counts_while_it_records():
     wait_until(lambda: audio._open > 0, what="the microphone test recording")
     sd.changed = True
     p, done, result = play()
-    assert done.wait(5) and isinstance(result["error"], PortAudioError) and sd.inits == 0, (result, sd.inits)
+    assert done.wait(5 * SLOW) and isinstance(result["error"], PortAudioError) and sd.inits == 0, (result, sd.inits)
     t.join(); sd.changed = False
     assert audio._open == 0
 
@@ -191,7 +191,7 @@ def a_reading_starts_on_the_output_in_use():
     """Headphones picked since PortAudio last read its list (no open fails): the reading plays on them."""
     sd = fresh(); sd.system = "Headset"
     p, done, result = play()
-    assert done.wait(5) and result["error"] is None, result
+    assert done.wait(5 * SLOW) and result["error"] is None, result
     assert [s.device for s in outputs(sd)] == ["Headset"], [s.device for s in outputs(sd)]
 
 
@@ -202,7 +202,7 @@ def a_switch_mid_reading_moves_the_rest_there():
     p, done, result = play(audio=speech)
     wait_until(lambda: outputs(sd) and len(heard(outputs(sd)[0])) > 0, what="the speaker playing")
     sd.system = "Headset"
-    assert done.wait(5) and result["error"] is None, result
+    assert done.wait(5 * SLOW) and result["error"] is None, result
     streams = outputs(sd)
     assert [s.device for s in streams] == ["Speakers", "Headset"], [s.device for s in streams]
     assert streams[0].closed and len(heard(streams[1])) > 0
@@ -220,7 +220,7 @@ def a_switch_while_dictating_stays_put():
     p, done, result = play(seconds=1.2)
     wait_until(lambda: outputs(sd) and len(heard(outputs(sd)[0])) > 0, what="the speaker playing")
     sd.system = "Headset"
-    assert done.wait(5) and result["error"] is None, result
+    assert done.wait(5 * SLOW) and result["error"] is None, result
     assert [s.device for s in outputs(sd)] == ["Speakers"] and not any(s.killed for s in sd.streams)
     r.stop()
     assert audio._open == 0
@@ -247,7 +247,7 @@ def the_reading_follows_what_the_platform_says_about_the_output():
             p.add(0, np.zeros(int(16000 * 1.6), np.float32)); p.finish()
             wait_until(lambda: outputs(sd) and len(heard(outputs(sd)[0])) > 0, what="the speaker playing")
             now.update(fp=fp_after, id=id_after)
-            assert done.wait(5) and result["error"] is None, result
+            assert done.wait(5 * SLOW) and result["error"] is None, result
             assert len(outputs(sd)) == speakers, (fp_after, id_after, len(outputs(sd)))
             assert all(s.closed for s in outputs(sd)[:-1]) and audio._open == 0
     finally:

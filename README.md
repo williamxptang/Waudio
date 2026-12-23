@@ -74,7 +74,7 @@ use a persona model's built-in voices.
 
 1. Python 3.12 or later (e.g. Homebrew `python@3.13`), then from this folder:
    `python3 -m venv ~/.venvs/waudio && ~/.venvs/waudio/bin/pip install -e '.[vad]'`
-   (`.[vad,ocr]` for the experimental page reading).
+   (add `pdf` to read PDFs aloud, `ocr` for the experimental page reading: `.[vad,ocr,pdf]`).
 2. Set your own identity in `backend/waudio/__init__.py`: `BUNDLE_ID` and `TEAM_ID` (your Apple
    Developer team; `test_identity.py` names the two checked copies to change with them). Without an
    Apple Development certificate the app is signed ad hoc: dictation and read aloud work, the
@@ -89,7 +89,7 @@ use a persona model's built-in voices.
 
 ```
 cd backend && python -m waudio                 # run without the app (Settings opens in your browser)
-python backend/tests/run.py                    # the fast set (install with .[vad,ocr]): each file within 30 s; no models needed
+python backend/tests/run.py                    # the fast set (install with .[vad,ocr,pdf]): each file within 30 s; no models needed
 python backend/tests/run.py --all              # also the runs with real models (your config.toml's)
 python backend/tests/run.py test_read          # only the files a change affects; the same run on nothing changed is refused (exit 75; TEST_AGAIN=1 runs it)
 ```

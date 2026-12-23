@@ -350,8 +350,9 @@ def a_reader_that_falls_behind_is_flagged_and_never_slows_capture():
     slow_far.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     slow.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
     stream.add(slow)
-    time.sleep(1.0)  # the reader reads nothing for a second
-    assert mic.index >= 150 * 1600, mic.index  # the capture went on (well past what the reader could hold)
+    # the reader reads nothing, and the capture goes on: well past what the reader could hold (a capture it held up would
+    # stop there for good, so waiting for the count misses nothing; how fast it counts is this machine's own)
+    assert wait_for(lambda: mic.index >= 150 * 1600, within=5), mic.index
     frames = dev.read_frames(slow_far)
     next(frames)
     flagged = [c for _, c in (next(frames) for _ in range(200)) if c["flags"] & dev.FLAG_GAP]

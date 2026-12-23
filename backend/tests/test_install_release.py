@@ -15,6 +15,7 @@ the previous release ran with when it refuses today's (its service and certifica
   python3 backend/tests/test_install_release.py
 """
 import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
+from waits import SLOW
 import os, subprocess, sys
 from install_kit import ROOT, SCRIPT, EXAMPLE, setup, release, run, server, version, trashed, unit_setup, pip_setup
 
@@ -112,7 +113,7 @@ def an_install_whose_output_is_gone_still_finishes_and_logs_every_step():
     p = subprocess.Popen(["bash", str(SCRIPT), "--tar", str(release(tmp, "1.0.2")), "--app", str(tmp / "app"), "--python",
                           sys.executable, "--config", str(tmp / "settings.toml"), *args], stdout=w, stderr=w, env=env)
     os.close(w)
-    assert p.wait(60) == 0
+    assert p.wait(60 * SLOW) == 0
     log = (tmp / "app" / "deploy.log").read_text()
     assert version(tmp) == "1.0.2" and "ready on 1.0.2" in log, log
     assert marks.read_text().split("\n")[:2] == ["stop", "start 1.0.2"], marks.read_text()

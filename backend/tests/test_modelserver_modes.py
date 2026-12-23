@@ -20,7 +20,7 @@ def choice(q):
 
 def a_mode_change_waits_for_the_running_call_then_the_llm_runs_in_it():
     pids = {m: SCRATCH / f"mode-{m}-{time.time_ns()}.pid" for m in ("lite", "fast")}
-    d = server(("--answer-s", "1.5"), llm_modes={m: ("--pidfile", str(f)) for m, f in pids.items()})
+    d = server(llm_modes={m: ("--pidfile", str(f)) for m, f in pids.items()}, held=True)
     p, q = d["port"], d["sup"].queue
     assert q.modes()["llm"]["mode"] == "lite" and wait_for(pids["lite"].exists, within=5)
     got = {}
@@ -32,6 +32,7 @@ def a_mode_change_waits_for_the_running_call_then_the_llm_runs_in_it():
     time.sleep(0.5)
     assert choice(q) == {"mode": "lite", "modes": {"lite": "the lite way", "fast": "the fast way"},
                                 "next": "fast", "problem": None}, "never mid-answer"
+    d["let_go"]()
     running.join(10)
     assert got.get("status") == 200, got  # the answer whole
     assert wait_for(lambda: q.modes()["llm"]["mode"] == "fast" and pids["fast"].exists()

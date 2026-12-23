@@ -707,12 +707,12 @@ assert errors == ["voice"] and not r.active and FakeEngine.voices_used == [], (e
 
 # a reading stopped before its error shows nothing (no notice, no Settings opening)
 class Boom(FakeEngine):
-    working = threading.Event()
+    working, breaks = threading.Event(), threading.Event()
     def speak(self, text, should_stop=lambda: False, voice=None, persona_text=None):
-        Boom.working.set(); time.sleep(0.2); raise RuntimeError("model broke")
+        Boom.working.set(); Boom.breaks.wait(10); raise RuntimeError("model broke")  # (at work until the check says so)
 errors.clear()
 rb = Reader(cfg, on_error=lambda k, m: errors.append(k), player_factory=player, engine=Boom(cfg))
-Boom.working.clear(); rb.read("Hello."); wait_until(Boom.working.is_set, what="the model at work"); rb.stop()
+Boom.working.clear(); rb.read("Hello."); wait_until(Boom.working.is_set, what="the model at work"); rb.stop(); Boom.breaks.set()
 nothing_more_for(0.4)  # stopped while the model is still at work: its error comes after the stop
 assert errors == [] and not rb.active, errors
 rb.read("Hello."); wait_until(lambda: errors and not rb.active, what="the model's error")

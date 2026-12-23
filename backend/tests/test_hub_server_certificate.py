@@ -12,7 +12,7 @@ import scratch  # first: run on its own too, its temp files go to a test run's f
 import json
 from types import SimpleNamespace
 from modelserver_kit import timed, wait_for
-from hub_kit import ask, hub, log_lines, server, stop_all
+from hub_kit import SERVER_SHOWN, ask, hub, log_lines, server, stop_all
 from waudio.server.api import Api
 from waudio.hub import backends as B
 
@@ -35,10 +35,8 @@ def a_trusted_model_server_answers_in_https():
     assert got["status"] == 200, got["body"][:300]
     assert wait_for(lambda: log_lines(h), within=2) and log_lines(h)[-1]["backend"] == "server", log_lines(h)[-1:]
     assert wait_for(lambda: owner(h)["backends"]["server"]["state"] == "ready", within=5), owner(h)["backends"]
-    import socket
-    from waudio.hub.settings import server_label
-    mine = server_label("", socket.gethostname())  # its own name, from its real status: the pages show it by that
-    assert mine != "Model server" and owner(h)["settings"]["server_name"] == mine, owner(h)["settings"]["server_name"]
+    # its own name, from its real status: the pages show it by that
+    assert owner(h)["settings"]["server_name"] == SERVER_SHOWN, owner(h)["settings"]["server_name"]
     assert calls(p), "its front door logs each call that reaches it (so an empty log means nothing did)"
 
 

@@ -8,6 +8,7 @@ test_worker_link_loss.py; a slow one: test_worker_link_rate.py.)
   python3 backend/tests/test_worker_link_start.py
 """
 import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
+from waits import SLOW
 import os, subprocess, sys, time
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -117,7 +118,7 @@ def an_engine_of_another_protocol_is_refused_by_the_worker():
                 pass
             assert msg[0]["op"] == "error" and msg[0]["type"] == "WorkerMismatch", msg[0]
         protocol.send(p.stdin, {"op": "quit"})
-        assert p.wait(5) == 0
+        assert p.wait(5 * SLOW) == 0
     finally:
         p.kill()
         p.wait()

@@ -13,6 +13,7 @@ schema; a problem fixed leaves the owner's list.
   python3 backend/tests/test_plugins_host.py
 """
 import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
+from waits import SLOW
 import json, os, shutil, subprocess, tempfile, threading, time
 from pathlib import Path
 from modelserver_kit import alive, timed, wait_for
@@ -861,7 +862,7 @@ def a_parts_messages_reach_its_process_and_back():
         ours, theirs = socket.socketpair()
         threading.Thread(target=full.attach, args=(ours,), daemon=True).start()
         theirs.sendall(b'{"ch": "plugin:held", "id": 0, "body": {}}\n')
-        assert entered.wait(5)  # the first in its handler: the queue's two places are free
+        assert entered.wait(5 * SLOW)  # the first in its handler: the queue's two places are free
         mine = receivers() - before
         theirs.sendall(b"".join(b'{"ch": "plugin:held", "id": %d, "body": {}}\n' % i for i in range(1, 6)))
         time.sleep(0.3)  # (read: two waiting, the queue full, the rest dropped)
@@ -1030,7 +1031,7 @@ def the_owners_copy_follows_the_approvals():
         h.parts = slow_parts
         first = threading.Thread(target=plugin_app.assemble_extension, args=(the_app, h))
         first.start()
-        assert inside.wait(10)
+        assert inside.wait(10 * SLOW)
         h.approve("tests.alpha")
         second = threading.Thread(target=plugin_app.assemble_extension, args=(the_app, h))
         second.start()

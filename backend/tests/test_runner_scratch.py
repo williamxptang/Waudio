@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # alone: it reads the whole machine's disk writes while each file runs
-"""The check runner (run.py) and the owner's shared test scratch (testscratch.py, scratch.py), on made-up test files: a
+"""The check runner (run.py) and the shared test scratch (testscratch.py, scratch.py), on made-up test files: a
 file's temp files land in the run's own folder and nothing goes to the owner's Trash (a check's `trash` lands in the
 run's); a run stopped by SIGTERM stops its file; a Waudio temp name left outside fails the run; a file run on its own
 keeps its temp files in a run's folder (every check file's first import); a fake model file has its size without its

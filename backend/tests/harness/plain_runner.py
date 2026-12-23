@@ -46,7 +46,7 @@ tool can't pass unseen.
 With the project's harness settings: the run starts only on the one interpreter they name (<PREFIX>_PYTHON_ANY=1 for a
 deliberate other one), drops secret-looking variables (…KEY, …TOKEN…) from the environment every check inherits, and
 lifts the network guard each check runs behind for the real-model runs only (<PREFIX>_ALLOW_NETWORK=1).
---changed asks the harness's picker (harness/impact.py) which test files the change reaches, file by file: a change to
+--changed asks the harness's picker which test files the change reaches, file by file: a change to
 the runner or the harness picks everything; a changed file of the extension also runs every check that drives Chrome;
 a changed file it places under no check makes it run the whole fast set, said with that file. A changed module also picks
 every check whose helper modules (*_kit.py) import it. Its blind spots, a module reached only through another module
@@ -62,7 +62,7 @@ try:  # (a run on a Python without it is refused by the interpreter check first,
 except ModuleNotFoundError:
     psutil = None
 
-import testscratch  # the owner's projects' shared test scratch, gate and write counters (vendored: keep it as it is)
+import testscratch  # the shared test scratch, gate and write counters (vendored: keep it as it is)
 
 # The project's facts, filled by configure(). Without harness settings (a copy without the kit) the harness names stay
 # None: no interpreter check, no scrub, no network guard escape, no --changed, and psutil's figures for the memory dial.
@@ -117,7 +117,7 @@ def configure(script, *, project, app_name, waits, settings=None, env_prefix=Non
                     "Application Support": Path(os.environ.get(f"{prefix}_OWN_SUPPORT")
                                                 or Path.home() / "Library" / "Application Support" / app_name)}
     facts.update(environment=None, interpreter_guard=None, kit=None, memory_budget=None, NETWORK_ESCAPE=None)
-    if settings is not None:  # the owner's test kit's harness, whose facts `settings` has stated (a module of it gone
+    if settings is not None:  # an optional test kit's harness, whose facts `settings` has stated (a module of it gone
         # fails here, loudly; only memory_budget may lack its pytest)
         facts["environment"], facts["interpreter_guard"], facts["kit"] = (
             importlib.import_module(f"harness.{name}") for name in ("environment", "interpreter_guard", "project"))
@@ -774,7 +774,7 @@ def kit_users(graph, folder=None):
 
 def changed_pick(changed, select, browser_checks=(), through_kits=None, always=()):
     """The test files a change reaches: (file names, why), or (None, why) when the whole fast set must run. `select` is
-    the picker's (harness/impact.py), asked about one changed file at a time, so a file it can't place is named; every
+    the picker's, asked about one changed file at a time, so a file it can't place is named; every
     pick also runs `always` (the guards: harness_settings.ALWAYS). A
     Python module by the checks that import it or name it in a string (a package's __main__.py also by those that
     name the package: `-m <package>`), any other file by the
@@ -874,7 +874,7 @@ def main(argv=None):
         if names:
             raise SystemExit("--changed picks the files itself: name none with it (a base is --base=REF, one word)")
         if interpreter_guard is None:
-            raise SystemExit("--changed needs the owner's test kit's harness (harness/ beside run.py), "
+            raise SystemExit("--changed needs an optional test kit's harness (harness/ beside run.py), "
                              "which this copy leaves out")
         from harness import impact  # (its import reads every source module: only when asked)
         if impact.missing_always():

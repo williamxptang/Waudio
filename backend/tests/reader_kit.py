@@ -5,7 +5,7 @@ file: the check files import it after scratch."""
 import os, re, subprocess, tempfile
 from pathlib import Path
 
-from waits import SLOW
+from waits import SKIPPED_REALTIME, SLOW
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -21,5 +21,8 @@ def reads_aloud(group):
     before = profiles()
     p = subprocess.run(["node", str(ROOT / "browser" / "tools" / "reader-test.mjs"), f"--only={group}"],
                        capture_output=True, text=True, timeout=28 * SLOW)
-    assert p.returncode == 0 and "reader checks: ok" in p.stdout, p.stdout[-3000:] + p.stderr[-2000:]
+    lines = p.stdout.splitlines()
+    print(*(l for l in lines if l.startswith(SKIPPED_REALTIME)), sep="\n", flush=True)
+    failed = "\n".join(l[:600] for l in lines if l.startswith("FAIL"))  # last: run.py shows the end of a long output
+    assert p.returncode == 0 and "reader checks: ok" in p.stdout, f"{p.stdout[-3000:]}{p.stderr[-2000:]}\nfailed:\n{failed}"
     assert profiles() <= before, profiles() - before  # no profile of its own left in the system temp folder

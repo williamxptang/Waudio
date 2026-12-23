@@ -1,5 +1,7 @@
 name: tests
 on: [push, pull_request]
+permissions:
+  contents: read
 jobs:
   fast:
     runs-on: macos-15  # Apple Silicon
@@ -10,10 +12,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: python -m pip install -e '.[vad,ocr]'
+      - run: python -m pip install -e '.[vad,ocr,pdf]'  # every extra: a check skips none
       # The fast set: no models needed. On CI ($CI is set) a file skipped for a missing tool
       # (Chrome, swiftc, node) fails the run, so nothing passes unrun.
-      - run: python backend/tests/run.py
+      # One file at a time: side by side on three CPUs its timers ran so late that checks of time failed by chance.
+      - run: python backend/tests/run.py --serial
         env:
+          CHROME: /Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing  # this image's own
           WAUDIO_TEST_SLOW: "3"    # a small virtual Mac: waits and file time limits x3
           WAUDIO_NO_REALTIME: "1"  # its timers run late: the real-time checks run on a real Mac only

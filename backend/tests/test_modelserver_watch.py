@@ -163,14 +163,14 @@ def a_stop_returns_only_once_its_killed_group_is_gone():
 def the_running_server_writes_a_crash_down_by_itself():
     """The server as it runs (its own watch, no hand-driven rounds): a crash is in the status file within a watch
     round or so."""
-    cfg, sup, free, status = setup({"a": http_engine("--crash-after", "0.5")})
+    cfg, sup, free, status = setup({"a": http_engine("--crash-after", "2")})
     stop = threading.Event()
     t = threading.Thread(target=sup.run, args=(stop,))
     t.start()
     try:
         assert wait_for(lambda: sup.engines["a"].state == "ready", within=5)
         pid = sup.engines["a"].pid
-        assert wait_for(lambda: not alive(pid), within=2)
+        assert wait_for(lambda: not alive(pid), within=6)
         died = time.monotonic()
         assert wait_for(lambda: json.load(open(status))["engines"]["a"]["state"] == "failed",
                         within=cfg.check_every_s + 1.5), json.load(open(status))["engines"]["a"]

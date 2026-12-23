@@ -16,14 +16,30 @@ LLM_MIB, TTS_MIB, ASLEEP_MIB = 7400, 4400, 2300  # the model server's measured f
 servers = []
 
 
+class Arrivals:
+    """The queue's arrival numbers (its `seq`), counted: a check waits until a call has really come to the queue."""
+    def __init__(self):
+        self.n = 0
+        self.lock = threading.Lock()
+
+    def __next__(self):
+        with self.lock:
+            self.n += 1
+            return self.n - 1
+
+
 def server(llm_flags=(), tts_flags=(), llm=None, tts=None, lag_s=0.0, llm_modes=None, mode_models=None, llm_ready=True,
-           **srv):
+           held=False, **srv):
     """A running server: an LLM (GPU), read-aloud (GPU) and dictation (CPU) stand-ins on one card; every engine call
     recorded with its time. The card's free memory is what the engines hold, as nvidia-smi would say. llm_ready: wait
-    for the LLM to be ready (else only for the front door and dictation)."""
+    for the LLM to be ready (else only for the front door and dictation). held: the LLM's answers are held until the
+    check calls d["let_go"]() (so what happens during a running call never races its end)."""
     voices = voices_folder()
     record = SCRATCH / f"queue-{time.time_ns()}.jsonl"
     record.write_text("")
+    answers = SCRATCH / f"answer-{time.time_ns()}"  # held: the LLM answers once this is there
+    if held:
+        llm_flags = (*llm_flags, "--answer-when", str(answers))
     engines = {
         "llm": http_engine("--record", str(record), "--start-s", "1.1", *llm_flags, device="gpu", gpu_mib=LLM_MIB,
                            role="llm", **{"start_timeout_s": 5, "slots": 2, "call_s": 1.0, "ready_s": 1.1, **(llm or {})}),
@@ -71,6 +87,7 @@ def server(llm_flags=(), tts_flags=(), llm=None, tts=None, lag_s=0.0, llm_modes=
 
     assert wait_for(lambda: sup.front is not None and (not llm_ready or llm_came())
                     and sup.engines["dictation"].state == "ready", within=8), sup.engines["llm"].reason
+    sup.queue.seq = Arrivals()  # no call has come yet
     watching = threading.Event()
 
     def watch():  # the card is never over-full, sampled often
@@ -80,7 +97,7 @@ def server(llm_flags=(), tts_flags=(), llm=None, tts=None, lag_s=0.0, llm_modes=
 
     threading.Thread(target=watch, daemon=True).start()
     servers.append((watching, None))
-    return {"sup": sup, "port": port, "record": record, "peak": peak, "stop": stop}
+    return {"sup": sup, "port": port, "record": record, "peak": peak, "stop": stop, "let_go": answers.touch}
 
 
 def calls(d, path=None):
@@ -108,20 +125,35 @@ def read(port, text, **kw):
     return call(port, "POST", "/v1/audio/speech", {"input": text, "voice": "tom"}, **kw)
 
 
-def in_order(d, makers, gap=0.1):
-    """Send the calls in makers one after another, gap seconds apart, each from its own thread. -> their results, in
-    order."""
-    out = [None] * len(makers)
+def start(d, maker):
+    """Send maker's call from its own thread and wait until it has come to the queue. -> the thread (its result:
+    `.got`, None until it is answered)."""
+    before = d["sup"].queue.seq.n
+    th = threading.Thread(target=lambda: setattr(th, "got", maker()), daemon=True)
+    th.got = None
+    th.start()
+    assert wait_for(lambda: d["sup"].queue.seq.n > before, within=5), "the call came to the queue"
+    return th
+
+
+def waiting(d):
+    return len(d["sup"].queue.waiting[0])
+
+
+def in_order(d, makers, meanwhile=None, gaps=()):
+    """Send the calls in makers, each once the one before has come to the queue (gaps: seconds more after each); then
+    meanwhile(threads), what a check looks at while the LLM's answers are held; then let them go. -> the calls'
+    results, in order."""
     threads = []
     for i, m in enumerate(makers):
-        th = threading.Thread(target=lambda i=i, m=m: out.__setitem__(i, m()), daemon=True)
-        th.start()
-        threads.append(th)
-        time.sleep(gap)
+        threads.append(start(d, m))
+        time.sleep(gaps[i] if gaps else 0)
+    if meanwhile:
+        meanwhile(threads)
+    d["let_go"]()
     for th in threads:
         th.join(40)
-    return out
-
+    return [th.got for th in threads]
 
 
 def stop_all():

@@ -9,6 +9,7 @@ going home: _home.py; the status: _status.py.)
   python3 backend/tests/test_modelserver_gpuqueue_controls.py
 """
 import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
+from waits import SLOW, in_time
 import json, threading, time
 from modelserver_kit import timed, wait_for
 from waudio.modelserver.front import control_allowed, own_host
@@ -16,7 +17,7 @@ from gpuqueue_kit import ASLEEP_MIB, CARD_MIB, call, calls, chat, read, server, 
 
 
 def a_pin_keeps_its_engine_and_a_call_that_needs_it_gone_is_told_at_once():
-    d = server(("--answer-s", "1.0"))
+    d = server(held=True)
     p, q = d["port"], d["sup"].queue
     assert call(p, "POST", "/gpu", {"pin": "llm"})["status"] == 200
     running = threading.Thread(target=lambda: chat(p, "a pinned LLM's call"), daemon=True)
@@ -24,21 +25,25 @@ def a_pin_keeps_its_engine_and_a_call_that_needs_it_gone_is_told_at_once():
     assert wait_for(lambda: q.snapshot()["0"]["running"].get("llm"), within=5)
     refused = read(p, "Pinned away.")  # told at once, not after the LLM's call
     assert refused["status"] == 503 and "pinned" in json.loads(refused["body"])["error"]["message"], refused["body"]
-    assert refused["s"] < 0.5, refused["s"]
+    assert running.is_alive(), "told while the LLM's call still ran"
+    in_time(refused["s"], 0.5, "a call a pin keeps out is told at once")
+    d["let_go"]()
     running.join(10)
     assert d["sup"].engines["llm"].state == "ready"
     assert call(p, "POST", "/gpu", {"pin": None})["status"] == 200
     assert read(p, "Unpinned.")["status"] == 200
 
 
+# own test: the owner's "free now" refused while a call runs, not a call refused by a pin
 def free_now_never_cuts_a_call():
-    d = server(("--answer-s", "1.5"))
+    d = server(held=True)
     p, q = d["port"], d["sup"].queue
     running = threading.Thread(target=lambda: chat(p, "running"), daemon=True)
     running.start()
     assert wait_for(lambda: q.snapshot()["0"]["running"].get("llm"), within=5)
     busy = call(p, "POST", "/gpu", {"free": "llm"})
     assert busy["status"] == 409 and "never cut" in json.loads(busy["body"])["error"]["message"], busy["body"]
+    d["let_go"]()
     running.join(10)
     assert call(p, "POST", "/gpu", {"free": "llm"})["status"] == 200
     assert d["sup"].engines["llm"].state == "stopped"
@@ -123,18 +128,19 @@ def a_pin_set_while_slots_are_saved_stops_the_switch():
     d = server(("--slot-files",), llm={"keep_slots": True})
     p, q = d["port"], d["sup"].queue
     assert chat(p, "a prompt to keep")["status"] == 200
-    real, saving = q._save_slots, threading.Event()
+    real, saving, saved = q._save_slots, threading.Event(), threading.Event()
 
     def slow_save(name):
         saving.set()
-        time.sleep(0.6)
+        saved.wait(20)
         return real(name)
     q._save_slots = slow_save
     got = {}
     t = threading.Thread(target=lambda: got.update(r=read(p, "A switch.")))
     t.start()
-    assert saving.wait(5)
+    assert saving.wait(5 * SLOW)
     assert call(p, "POST", "/gpu", {"pin": "llm"})["status"] == 200  # lands while the slots are saved
+    saved.set()
     t.join(10)
     assert got["r"]["status"] == 503 and "pinned" in json.loads(got["r"]["body"])["error"]["message"], got["r"]["body"]
     assert d["sup"].engines["llm"].state == "ready"
@@ -144,19 +150,19 @@ def a_call_during_free_now_counts_what_is_left_of_it():
     """While the owner's "free now" runs (its slots saved slowly here), a call for read-aloud with a 1 s limit is told
     at once that it would wait longer: the freeing still to come counts in its wait, beside read-aloud's start."""
     from waudio.modelserver.gpuqueue import Busy
-    d = server(("--answer-s", "0.1"))
+    d = server()
     p, q = d["port"], d["sup"].queue
-    real, saving = q._save_slots, threading.Event()
+    real, saving, saved = q._save_slots, threading.Event(), threading.Event()
 
     def slow_save(name):
         saving.set()
-        time.sleep(1.5)
+        saved.wait(20)
         return real(name)
     q._save_slots = slow_save
-    q.free_s["llm"] = 1.5  # as learned on the model server: freeing it takes this long
+    q.free_s["llm"] = 15.0  # as learned on the model server: freeing it takes this long
     freeing = threading.Thread(target=lambda: call(p, "POST", "/gpu", {"free": "llm"}))
     freeing.start()
-    assert saving.wait(5)
+    assert saving.wait(5 * SLOW)
     t0 = time.monotonic()
     try:
         q.leave(q.enter("read-aloud", 1.0), learn=False)
@@ -164,8 +170,10 @@ def a_call_during_free_now_counts_what_is_left_of_it():
     except Busy as e:
         told = str(e)
     took = time.monotonic() - t0
+    saved.set()
     freeing.join(10)
-    assert told and "would wait about" in told and took < 0.5, (told, took)
+    assert told and "would wait about" in told, told  # not "still queued": told before its limit
+    in_time(took, 0.5, "a call during free now is told at once")
 
 
 def a_pin_is_refused_while_a_switch_stops_the_engine():
@@ -181,19 +189,20 @@ def a_pin_is_refused_while_a_switch_stops_the_engine():
     assert got["status"] == 409 and "being freed now" in json.loads(got["body"])["error"]["message"], got["body"]
 
 
+# own test: the owner's controls refused during a freeing, not a call's expected wait
 def free_now_and_pin_refuse_plainly():
-    d = server(("--answer-s", "1.5"))
+    d = server()
     p, q = d["port"], d["sup"].queue
-    real, saving = q._save_slots, threading.Event()
+    real, saving, saved = q._save_slots, threading.Event(), threading.Event()
 
     def slow_save(name):
         saving.set()
-        time.sleep(0.6)
+        saved.wait(20)
         return real(name)
     q._save_slots = slow_save
     t = threading.Thread(target=lambda: call(p, "POST", "/gpu", {"free": "llm"}))
     t.start()
-    assert saving.wait(5)
+    assert saving.wait(5 * SLOW)
     cases = [  # (control, words of its refusal): while the LLM is being freed
         ({"pin": "llm"}, "being freed now"),
         ({"free": "llm"}, "switching now"),
@@ -202,6 +211,7 @@ def free_now_and_pin_refuse_plainly():
     for body, words in cases:
         got = call(p, "POST", "/gpu", body)
         assert got["status"] == 409 and words in json.loads(got["body"])["error"]["message"], (body, got["body"])
+    saved.set()
     t.join(10)
     q._save_slots = real
     gone = call(p, "POST", "/gpu", {"free": "llm"})  # freed now: nothing to free

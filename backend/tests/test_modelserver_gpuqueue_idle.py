@@ -26,6 +26,8 @@ def an_idle_card_is_emptied_and_only_a_call_loads_it_again():
     assert d["sup"].queue.snapshot()["0"]["freed"] == {"llm": "idle"}
     time.sleep(1.5)
     assert state(d) == "stopped", "nothing but a call loads it again"
+    assert call(d["port"], "POST", "/gpu", {"free_after": -1})["status"] == 200  # not emptied again while this looks
+    assert state(d) == "stopped"
     assert chat(d["port"], "Back on.")["status"] == 200
     assert state(d) == "ready" and d["sup"].queue.snapshot()["0"]["freed"] == {}
 

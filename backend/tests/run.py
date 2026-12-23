@@ -16,11 +16,11 @@ import os, signal, subprocess, sys
 from pathlib import Path
 
 import waits  # its SLOW (how much slower this machine is), not this file's SLOW runs
-try:  # the owner's test kit's harness: its facts first, before any of its modules is imported
+try:  # an optional test kit's harness: its facts first, before any of its modules is imported
     import harness_settings
-except ModuleNotFoundError as missing:  # only the public copy leaves it out (publish/export.py); here
-    if missing.name != "harness_settings":  # (here test_testkit_pin.py fails on a harness file gone,
-        raise                                # and test_runner_harness.py when the guards are off)
+except ModuleNotFoundError as missing:  # not in this copy
+    if missing.name != "harness_settings":
+        raise
     harness_settings = None
 from harness import plain_runner
 from project import ALSO_READS, PROJECT, also_read  # (not scratch: importing it would start a run before the gate)

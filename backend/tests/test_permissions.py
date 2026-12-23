@@ -9,6 +9,7 @@ listener runs on Accessibility) and never reported. Each check builds its own ap
   python3 backend/tests/test_permissions.py
 """
 import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
+from waits import SLOW
 import shutil, sys, tempfile, threading
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -45,7 +46,7 @@ def granted_accessibility_offers_a_restart():
         a.check_permissions()                      # it starts without Accessibility
         assert a.missing == ["accessibility"] and not asked
         granted["accessibility"] = True; a.check_permissions()
-        assert a.asked_done.wait(5), "no restart offered"
+        assert a.asked_done.wait(5 * SLOW), "no restart offered"
         a.asked_done.clear(); threading.Event().wait(0.2)
         assert len(asked) == 1 and restarts == want, (answer, asked, restarts)
         a.check_permissions()                      # nothing new: no second offer
@@ -61,7 +62,7 @@ def one_dialog_at_a_time():
         asked.append(text); a.asked_done.set(); hold.wait(5); return False
     osd.ask_restart = ask
     a.check_permissions(); granted["accessibility"] = True; a.check_permissions()
-    assert a.asked_done.wait(5)
+    assert a.asked_done.wait(5 * SLOW)
     granted["accessibility"] = False; a.check_permissions(); granted["accessibility"] = True; a.check_permissions()
     hold.set(); threading.Event().wait(0.2)
     assert len(asked) == 1 and not restarts, asked

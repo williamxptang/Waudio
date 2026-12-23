@@ -30,19 +30,20 @@ def the_owners_mode_is_kept_across_a_restart():
 
 def the_owners_choice_is_kept_before_it_is_applied():
     from waudio.modelserver import config
-    d = server(("--answer-s", "1.5"), llm_modes={"lite": (), "fast": ()})
+    d = server(llm_modes={"lite": (), "fast": ()}, held=True)
     p, q = d["port"], d["sup"].queue
     running = threading.Thread(target=lambda: chat(p, "a long answer"), daemon=True)
     running.start()
     assert wait_for(lambda: q.snapshot()["0"]["running"].get("llm"), within=5)
     call(p, "POST", "/gpu", {"mode": {"llm": "fast"}})
     assert config.kept_modes(d["sup"].cfg.status_file) == {"llm": "fast"}, "a restart meanwhile keeps the choice"
+    d["let_go"]()
     running.join(10)
 
 
 def a_choice_taken_back_before_it_applies_is_what_is_kept():
     from waudio.modelserver import config
-    d = server(("--answer-s", "1.5"), llm_modes={"lite": (), "fast": ()})
+    d = server(llm_modes={"lite": (), "fast": ()}, held=True)
     p, q = d["port"], d["sup"].queue
     running = threading.Thread(target=lambda: chat(p, "a long answer"), daemon=True)
     running.start()
@@ -50,6 +51,7 @@ def a_choice_taken_back_before_it_applies_is_what_is_kept():
     call(p, "POST", "/gpu", {"mode": {"llm": "fast"}})
     call(p, "POST", "/gpu", {"mode": {"llm": "lite"}})  # back to where it is, before fast was applied
     assert config.kept_modes(d["sup"].cfg.status_file) == {"llm": "lite"}, "a restart must never start fast"
+    d["let_go"]()
     running.join(10)
 
 

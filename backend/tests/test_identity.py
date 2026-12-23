@@ -118,7 +118,7 @@ def checked_copies_match_the_source():
         if rel.startswith("publish/") and not (ROOT / rel).exists():
             continue  # the public copy has no publish/ folder (it is what publish/ makes)
         if rel.startswith("browser/core/") and not (ROOT / "publish").exists():
-            continue  # nor the plugin parts' runtime (publish/export.py leaves it out)
+            continue  # nor the plugin parts' runtime (not in this copy)
         values = [m.group(1) for line in (ROOT / rel).read_text().splitlines() if (m := re.match(pattern, line))]
         assert values == [want], f"{rel}: {values} should be [{want!r}]"
 

@@ -74,7 +74,7 @@ def the_scan_finds_a_delete():
 FOLDER_GONE = re.compile(r"\brmtree\s*\(|\brmSync\s*\(|\brmdirSync\s*\(|(?<![\w.])rm\s*\(|\.rm\s*\(|\brmdir\s*\("
                          r"|\[\s*[\"']rm[\"']")  # (TemporaryDirectory's own cleanup aside: kept by decision)
 SWEEP_ONLY = {"backend/tests/testscratch.py"}  # the kit's sweep: its finished run folders under /tmp/ts, nothing else
-#: files of the owner's test kit carried byte for byte (pinned to its release), each allowed its removals for good by name
+#: files of an optional test kit carried byte for byte (pinned to its release), each allowed its removals for good by name
 #: (the owner's word, 2026-12-12, "Allow, by name"), one reason each; one more in one, or one in any other file, still
 #: fails. Every one lies under /tmp/ts (the test-scratch exception; the kit lists each with its reason)
 KIT_REMOVALS = {

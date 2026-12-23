@@ -11,6 +11,7 @@ the retired llm, llm_profiles, providers and llm_via is read and ignored: the ca
   python3 backend/tests/test_hub_wbridge.py
 """
 import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
+from waits import SLOW
 # needs: macos
 import http.client, json, logging, threading, time
 from modelserver_kit import timed
@@ -266,7 +267,7 @@ def a_key_just_saved_is_never_undone_by_an_older_read():
         reading.set(); go.wait(10)
         return None
     b = Wbridge("http://127.0.0.1:9/route/v1", secret=slow)
-    assert b.key_saved() is False and reading.wait(10)
+    assert b.key_saved() is False and reading.wait(10 * SLOW)
     b.set_key(KEY)
     go.set()
     end = time.monotonic() + 10

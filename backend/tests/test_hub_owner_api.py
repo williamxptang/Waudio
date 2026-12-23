@@ -18,7 +18,7 @@ import scratch  # first: run on its own too, its temp files go to a test run's f
 import json, tomllib
 from types import SimpleNamespace
 from modelserver_kit import timed, wait_for
-from hub_kit import MacStandin, hub, server, stop_all
+from hub_kit import SERVER_SHOWN, MacStandin, hub, server, stop_all
 from waudio import platforms as osd
 from waudio.config import toml_value
 from waudio.hub.app import keep_name
@@ -301,11 +301,9 @@ def server_is_read_and_its_llm_mode_set():
     api = api_on(h)
     code, st = api.call("GET", "server", {})
     assert code == 200 and st["engines"]["llm"]["state"] == "ready" and st["modes"]["llm"]["mode"] == "lite", st
-    import socket
-    from waudio.hub.settings import server_label
     assert h.router.backends["server"].probe()[0]
     h.settings.asr = ["server"]
-    assert h.router.shown("server") == server_label("", socket.gethostname()) != "Model server"  # by the name it gives itself
+    assert h.router.shown("server") == SERVER_SHOWN, h.router.shown("server")  # by the name it gives itself
     code, out = api.call("POST", "server/mode", {"mode": "fast"})
     assert code == 200 and out["when"] in ("next idle", "now"), out
     assert wait_for(lambda: p["sup"].queue.modes()["llm"]["mode"] == "fast", within=10)
