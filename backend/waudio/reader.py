@@ -13,6 +13,7 @@ import numpy as np
 
 from . import audio as sound
 from . import priority, readlog
+from .budget import NoRoom, refusal
 from .engine import sentences, spoken
 from .engine.tts import READ_SEED, Moody, VoiceMissing
 from .output import player as playback
@@ -71,6 +72,7 @@ class Reader:
         """Several texts read one after another as one reading, each [(text, voice, persona[, speed])] in its own
         voice (None: the chosen one), persona (None: the voice's own; "": none) and speed (on top of the
         reading speed; left out: 1.0). One stop ends it all."""
+        asked = time.monotonic()  # "first sound after" counts from here, a model's load included
         parts = [(*p, 1.0)[:4] for p in parts]
         kept = [(n, part) for n, part in enumerate(parts) if sentences.split(part[0])]  # n: as the caller counts
         pieces = [(s, v, p, sp) for _, (t, v, p, sp) in kept for s in sentences.split(t)]
@@ -89,7 +91,7 @@ class Reader:
             self.last_text, self.last_parts = text, parts
             self.piece_parts, self.part = piece_parts, piece_parts[0]
             self.finished = False
-            self.jobs.put(("read", (self.generation, pieces, ends)))
+            self.jobs.put(("read", (self.generation, pieces, ends, asked)))
             self.hud("reading", "")
         log.info(f"reading {len(text)} chars in {len(pieces)} pieces" + (f", {len(parts)} parts" if len(parts) > 1 else ""))
         self.on_change()
@@ -146,8 +148,9 @@ class Reader:
             self.player.stop()
             self.player = None
 
-    def load(self):
-        self.jobs.put(("load", None))
+    def load(self, quietly=None):
+        """quietly: a start's load (the memory budget's background()): one that doesn't fit is only logged."""
+        self.jobs.put(("load", quietly))
 
     def unload(self):
         sound.release_kept()  # (the owner's Unload all: the kept speaker goes too)
@@ -182,11 +185,6 @@ class Reader:
         finally:
             done.set()
 
-    def unload_if_idle(self):
-        minutes = self.cfg.get("unload_after_minutes", 0)
-        if minutes and self.resident and not self.active and time.monotonic() - self.last_used > minutes * 60:
-            self.jobs.put(("unload", "idle"))
-
     def close(self):
         self.stop(keep=False)
         sound.release_kept()
@@ -207,11 +205,15 @@ class Reader:
                     for voice in dict.fromkeys(v for _, v, *_ in arg[1]):
                         if not self.engine.voice(voice):
                             raise VoiceMissing(voice or self.cfg.get("voice", ""))  # before a long model load
+                if kind == "load" and arg:
+                    try:
+                        with arg():
+                            self._load()
+                    except NoRoom as e:
+                        log.info(f"voice model not loaded at start: {e}")
+                    continue
                 if kind in ("load", "read"):
                     self._load()  # also swaps to a newly chosen model
-                minutes = self.cfg.get("unload_after_minutes", 0)
-                if kind == "unload" and arg == "idle" and minutes and time.monotonic() - self.last_used <= minutes * 60:
-                    continue  # used since (a hub call): still in use
                 if kind == "unload" and not self.active:
                     self.engine.unload()
                     log.info("voice model unloaded")
@@ -223,9 +225,10 @@ class Reader:
                 self._failed(arg, "voice", "Choose a voice for reading aloud (Settings → Speech)" if str(e) else
                              "No voice yet: add a recording to the voices folder, or pick a built-in voice "
                              "(Settings → Speech)")
-            except Exception as e:  # the type only: a message could quote the text being read
-                log.error(f"read aloud: {kind} failed ({type(e).__name__})")
-                self._failed(arg, "error", f"Reading aloud failed ({type(e).__name__}) — see the log")
+            except Exception as e:  # the type only: a message could quote the text being read (the memory budget's can't)
+                why = refusal(e)
+                log.error(f"read aloud: {kind} failed ({why or type(e).__name__})")
+                self._failed(arg, "error", why or f"Reading aloud failed ({type(e).__name__}) — see the log")
 
     def _load(self):
         if self.engine.loaded and self.engine.loaded_model == self.cfg["model"]:
@@ -264,10 +267,9 @@ class Reader:
             ms = default
         return min(max(0.0, ms), PAUSE_MAX_MS) / 1000 / max(float(self.cfg.get("speed", 1.0) or 1.0), 0.1)
 
-    def _read(self, gen, pieces, ends):
+    def _read(self, gen, pieces, ends, asked):
         stale = lambda: gen != self.generation
         player = None
-        t0 = time.monotonic()
         quiet, sounded = 0, False  # the current piece: samples of silence at the end of what it has played; any played
         def play(i, audio):  # -> False once this reading is stale
             nonlocal player, quiet, sounded
@@ -289,7 +291,7 @@ class Reader:
                         player.keep_s = 0.0
                     if self.hold:  # paused before it began
                         player.pause()
-                    log.info(f"first sound after {time.monotonic() - t0:.2f}s")
+                    log.info(f"first sound after {time.monotonic() - asked:.2f}s")
                 player.add(i, audio)
                 return True
 

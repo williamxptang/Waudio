@@ -2,7 +2,8 @@
 own (started as model workers are: worker/client.command), one run at a time, ended after a hard time
 limit or on stop / quit, its model workers with it (one process group). If this app dies, the harness
 notices its parent is gone and ends itself (PARENT_ENV). Each run's output lines are kept for the page,
-the end note last; the run's summary.md is read back.
+the end note last; the run's summary.md is read back. A developer's tool: its models are outside the memory
+budget (budget.py).
 """
 import collections, datetime, os, signal, subprocess, threading, time
 

@@ -17,6 +17,7 @@ import json, os, re, shutil, struct, time
 from pathlib import Path
 
 from . import NAME, config, health
+from .budget import NoRoom, estimate
 from . import platforms as osd
 from .engine import models
 from .health import GREEN, RED, YELLOW
@@ -24,7 +25,6 @@ from .health import GREEN, RED, YELLOW
 TEST_SENTENCE = "The quick brown fox jumps over the lazy dog."
 TEST_SLOW_S = 5.0      # the model test taking longer than this: yellow (slow)
 TEST_MATCH = 0.6       # share of the sentence's words that must come back
-MEMORY_MARGIN = 1.2    # a model needs about this times its weights in free memory
 LOW_DISK_GB = 1.0
 
 
@@ -102,12 +102,16 @@ def check_model_files(app):
                        "Choose another model", pane="model", arg="model/asr", model=path)]
     out = [result("model-files", "Dictation model files", GREEN, f"{info['name']}: all weight files whole")]
     loaded = app.engine.loaded and app.engine.loaded_model == app.cfg["engine"]["model"]
-    free = osd.free_memory_gb()
-    need = sum(f.stat().st_size for f in Path(path).expanduser().glob("*.safetensors")) / 1e9 * MEMORY_MARGIN
-    if not loaded and free is not None and need > free:
+    free, why = app.budget.free(), None
+    if not loaded:
+        try:
+            app.budget.check("asr", estimate(path), info["name"])
+        except NoRoom as e:
+            why = e.detail
+    if why:
         out.append(result("model-memory", "Memory", YELLOW,
-                          f"{info['name']} needs about {need:.1f} GB; {free:.1f} GB is free — "
-                          "close other apps or choose a smaller model", "Choose a model", pane="model", arg="model/asr", model=path))
+                          f"{info['name']}: {why} — close other apps or choose a smaller model",
+                          "Choose a model", pane="model", arg="model/asr", model=path))
     else:
         out.append(result("model-memory", "Memory", GREEN, "Loaded" if loaded else f"Fits ({free:.1f} GB free)"
                           if free is not None else "Not measured"))

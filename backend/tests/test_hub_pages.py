@@ -44,7 +44,7 @@ def the_llm_section_has_its_tabs_keeps_them_through_a_redraw_and_answers_a_quest
     assert a.hub.router.shown("server") == server, a.hub.router.shown("server")
     seen = drive("llm", when_ready=lambda: Api(a).call("POST", "hub/key", {"name": "wbridge", "value": KEY}))
     try:
-        assert seen["nav"][:5] == ["General", "Dictate", "Speech", "LLM", "History"], seen["nav"]  # the first group, in this order
+        assert seen["nav"][:6] == ["General", "Dictate", "Speech", "mac-driver", "LLM", "History"], seen["nav"]  # the first group, in this order
         assert seen["navOn"] == "LLM", seen["navOn"]
         assert seen["header"] == ["LLM", "Language models for your programs, through Wbridge on this Mac."], seen["header"]
         assert seen["tabs"] == [["overview", "Overview", "true"], ["models", "Models", "false"], ["programs", "Programs", "false"],

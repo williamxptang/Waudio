@@ -1,7 +1,7 @@
 // History pane, in two tabs (#history/dictations, #history/calls; #history alone: Dictations): Calls (history/calls.js: the calls
 // programs made through the hub) and Dictations: every dictation ([history]), newest on top — a new one pushes the rest down.
-// Search, Copy, Transcribe again (the newest 3 keep their recording, until a restart; every kept one with
-// Keep recordings on; with History off, those 3 are listed on their own, "Not saved") and Delete per entry, Clear history; both deletions ask twice (components/confirm.js).
+// Search, Copy, Transcribe again (the newest 3 keep their recording, and every one not yet text, until a restart; every kept one with
+// Keep recordings on; with History off, those are listed on their own, "Not saved") and Delete per entry, Clear history; both deletions ask twice (components/confirm.js).
 // A kept recording also gets Play and a "What I said" box: the words you really said, saved on change.
 // The list is fetched on its own (it can be long); the pane redraws when state.history.version moves.
 import { api } from "../api.js";

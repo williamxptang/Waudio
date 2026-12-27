@@ -14,8 +14,9 @@ import scratch  # first: run on its own too, its temp files go to a test run's f
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from waudio.budget import NoRoom, refusal
 from waudio.hub import router as router_module
-from waudio.hub.backends import Backend
+from waudio.hub.backends import Backend, Mac
 from waudio.hub.errors import HubError
 from waudio.hub.router import Router
 from waudio.hub.settings import parse
@@ -261,6 +262,34 @@ CHECKS = (a_failure_before_the_first_byte_moves_on, a_failure_after_the_first_by
           the_preview_names_the_backend_a_call_reaches_and_why_the_others_are_passed_over,
           after_its_rest_a_backend_is_tried_again_by_one_call_while_the_others_go_on,
           a_surprise_from_a_backend_tried_again_doesnt_hold_it)
+def no_room_on_this_mac_is_no_failure_of_it():
+    """The memory budget refusing a load rests nothing; the next backend may answer, and if none does the owner hears why."""
+    FULL = NoRoom("the voice", "it needs about 6 GB", "Quit other apps.", "free")
+
+    def refused():
+        try:
+            Mac(None)._typed(lambda: (_ for _ in ()).throw(FULL), "dictation")
+        except HubError as e:
+            return e
+
+    def why(r):
+        try:
+            r.call(SERVICE[0], lambda b, m: b.work(Sink()), Sink(), {})
+        except HubError as e:
+            return refusal(e)
+
+    r, b, clock = router(["mac", "server"], {"mac": [refused()]})
+    assert run(r)[0] == "answered by server" and run(r)[0] == "answered by mac", (b["mac"].calls, r.cool)
+    assert not r.cool and not r.fails
+    for names, scripts, more in ((["mac"], {"mac": [refused()]}, {}), (["mac", "server"], {"mac": [refused()], "server": ["down"]}, {}),
+                                 (["server", "mac"], {"mac": [refused()], "server": ["down"]}, {}),
+                                 (["mac", "server"], {"mac": [refused()]}, {"fallback": False})):
+        r, b, clock = router(names, scripts, **more)
+        assert why(r) == str(FULL), (names, more)
+        assert "mac" not in r.cool and "mac" not in r.fails, (names, more, r.cool)
+
+
+CHECKS += (no_room_on_this_mac_is_no_failure_of_it,)
 for service in ("asr", "tts", "ocr"):  # every service is routed the same way
     SERVICE[0] = service
     for check in CHECKS:

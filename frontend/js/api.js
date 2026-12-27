@@ -74,6 +74,13 @@ export const api = {
   readUnload: () => call("POST", "read/unload", {}),
   ocrModels: () => call("GET", "ocr/models"),
   ocrPickModelsDir: () => call("POST", "ocr/models/pick", {}),
+  // mac-driver and this Mac's language model (backend/waudio/server/driver_api.py)
+  driverModels: () => call("GET", "driver/models"),
+  driverPickModelsDir: () => call("POST", "driver/models/pick", {}),
+  driverLoad: () => call("POST", "driver/load", {}),
+  driverUnload: () => call("POST", "driver/unload", {}),
+  driverToggle: () => call("POST", "driver/toggle", {}),
+  driverAskPicture: () => call("POST", "driver/ask-picture", {}),
   history: (q, offset, limit) => call("GET", "history?" + new URLSearchParams({ q: q || "", offset: offset || 0, limit: limit || 200 })),
   historyCopy: (id) => call("POST", "history/copy", { id }),
   historyAgain: (id) => call("POST", "history/again", { id }),

@@ -114,6 +114,7 @@ async function poll() {
   try {
     state = await api.state();
     applyChrome();
+    if (drawn === current) current.live?.(state);  // numbers a pane rewrites in place, without a redraw
     const busy = document.activeElement?.matches("input, textarea, select") || document.querySelector(".recording")
       || document.querySelector(".model-options:not([hidden])");  // a model's ⚙︎ open: its edits kept until it closes
     if (!busy && JSON.stringify(current.slice(state)) !== lastSlice) {

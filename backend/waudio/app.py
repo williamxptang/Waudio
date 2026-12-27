@@ -16,6 +16,7 @@ from PIL import Image, ImageDraw
 
 from . import LOG_FILE, NAME, __version__, browsers, checks, config, health, priority
 from . import audio as sound
+from .budget import Budget, NoRoom, estimate, refusal
 from . import platforms as osd
 from .engine import SAMPLE_RATE, Engine, breeze, keyboard_choice, models, persona, segments, tts
 from .engine import engine as engine_module
@@ -23,6 +24,7 @@ from .input.keyboard import Keyboard
 from .input.microphone import Recorder
 from .input.shortcut import check, describe
 from .harness.background import HarnessRun
+from .mac_driver.driver import BUSY as DRIVER_BUSY, Driver
 from .history import History
 from .live import ROLLBACK_TOKENS, LiveSession, joiner
 from .reader import Reader
@@ -42,9 +44,10 @@ ICON = {"idle": (None, True), "listening": ((64, 132, 230), True),
         "transcribing": ((96, 156, 222), True), "loading": ((127, 176, 214), True),
         "off": (None, False), "attention": ((255, 149, 0), True), "blocked": ((255, 59, 48), True)}
 MIN_SECONDS = 0.4    # shorter recordings are treated as an accidental press
-IDLE_CHECK_S = 10    # how often "unload when idle" is checked: a 1-minute setting unloads within 1:10
+IDLE_CHECK_S = 10    # how often the memory budget is checked (budget.housekeeping)
 HISTORY = 10         # dictations kept in memory with their recordings (all texts: Settings → History)
-HISTORY_AUDIO = 3    # of those, the newest keep their recording, to transcribe again
+HISTORY_AUDIO = 3    # of those, the newest keep their recording, to transcribe again (one not yet text keeps it: _owed)
+OWED_BYTES = 512 * 2**20  # recordings not yet text, held in memory at most (over two hours of speech): then the oldest goes
 SILENT_PEAK = 0.01   # recordings quieter than this everywhere are treated as silence (as microphone.SILENT_PEAK)
 MUTE_LAG_S = 0.15    # sound still on its way out of the speakers when they are muted
 MUTE_AFTER_S = 0.45  # the mute waits this long, so the start sound can play
@@ -77,6 +80,8 @@ NOTHING = "Didn't catch anything"
 MAX_NOTICE = 120  # characters: readable in the pill's longest notice (8 s at ~15 a second), on its two lines
 SLEPT_NOTE = "Cut off by sleep or screen lock"  # History's mark on a dictation sleep or lock ended (no notice is shown)
 NO_DICTATION = 0  # notify(of=…): a message about no dictation (History, copying…); recordings count from 1
+UNLOADED = "Model unloaded (loads on first use)"
+MENU_GONE_S = 0.25  # after a click in the menu: the app in front answers for its selection again
 FAILED_TEXT = "[Transcribing failed]"  # History's text for a recording that failed (Transcribe again while it is kept)
 UNTRANSCRIBED = "[Not transcribed]"  # …and for one cancelled (sleep, lock, Esc) before any words were typed
 
@@ -163,7 +168,12 @@ class App:
         self.cfg.setdefault("read", {})
         self.cfg.setdefault("history", {})
         self.cfg.setdefault("ocr", {})
+        self.cfg.setdefault("llm", {})
+        self.cfg.setdefault("mac_driver", {})
+        self.cfg.setdefault("memory", {})
+        self.budget = Budget(self.cfg["memory"])  # every model load asks it for room (_register_models)
         self.engine = Engine(self.cfg["engine"], self.cfg["text"])  # shares the dicts: changes reach it
+        self.engine.budget = self.budget
         self.recorder = Recorder()
         self.jobs = queue.Queue()
         self.lock = threading.Lock()
@@ -188,7 +198,7 @@ class App:
         self.mic_lock = threading.Lock()     # the microphone check and a dictation's start never overlap
         self.check_problems = []           # the yellow and red results of the last run (health.py lists them)
         self.store = History(osd.data_dir(), self.cfg["history"])  # every dictation, on this Mac only
-        self.history = collections.deque(maxlen=HISTORY)  # the recent list (memory): {"text", "at", "audio", "id"}, newest last
+        self.history = collections.deque()  # the recent list (memory, HISTORY long: _trim_history): {"text", "at", "audio", "id"}, newest last
         for e in self.store.recent(HISTORY):  # the recent list survives a restart (without the recordings)
             self.history.append({"text": e["text"], "at": time.strftime("%H:%M", time.localtime(e["t"])),
                                  "audio": None, "id": e["id"]})
@@ -236,6 +246,17 @@ class App:
         self.reader = Reader(self.cfg["read"], hud=osd.hud, on_change=self.refresh, on_error=self._read_failed)
         # the owner's options for the local voice model being read with (Settings → Model → TTS, its ⚙︎), read live
         self.reader.engine.options = lambda model: options.local_voice(self.cfg.get("hub") or {}, model)
+        self.reader.engine.budget = self.budget
+        try:  # the language model this Mac runs itself (Settings → Model → LLM → This Mac)
+            from .mac_driver.llm import LocalLlm
+            self.llm = LocalLlm(self.cfg["llm"])
+            self.llm.budget = self.budget
+            self.llm.changed = self.refresh  # loaded, unloaded: the menu says so
+        except Exception:
+            log.exception("the local language model isn't available")
+            self.llm = None
+        self.driver = Driver(self)
+        osd.HOST_COMMANDS["driver_stop"] = self.driver.stop  # the pill's stop button
         self.harness = HarnessRun()  # Settings → Developer → OCR (its own process; stopped on quit)
         self.recording_voice = False  # Settings → Speech is recording your voice sample
         self.read_busy = threading.Lock()  # one read-shortcut press handled at a time (it copies)
@@ -250,6 +271,54 @@ class App:
         osd.HOST_COMMANDS["pill_spot"] = self.pill_spot  # where you dropped the pill (Settings → Pill → Place…)
         osd.HOST_COMMANDS["pill_placing"] = self.pill_placed  # the host ended placing mode itself (after 2 minutes)
         self.pill_placing = False  # Settings → Pill → Place… is on: the page shows Done
+        self._register_models()
+
+    # ---------- memory (budget.py) ----------
+    def _register_models(self):
+        """What the budget counts, and may unload when idle. Looked up at each call: the hub and the tests swap them."""
+        pages = self._hub_pages
+        voice = lambda: getattr(self.reader.engine, "local", self.reader.engine)  # this Mac's own, never the routed one
+        llm = lambda: self.llm
+        self.budget.add("asr", "the dictation model", lambda: self.engine.loaded,
+                        lambda: estimate(getattr(self.engine, "loaded_model", None)), lambda: self.last_used,
+                        self._asr_idle, self._release_asr)
+        self.budget.add("tts", "the voice", lambda: self.reader.resident,
+                        lambda: estimate(getattr(voice(), "loaded_model", None)), lambda: self.reader.last_used,
+                        self._voice_idle, self._release_voice)
+        self.budget.add("ocr", "the page reader", lambda: bool(pages() and pages().ocr_loaded),
+                        lambda: getattr(pages(), "ocr_size", 0.0), lambda: getattr(pages(), "ocr_used", 0.0),
+                        lambda: bool(pages() and not pages().in_use("ocr")),
+                        lambda: bool(pages() and pages().release_ocr()))
+        self.budget.add("llm", "the language model", lambda: bool(llm() and llm().loaded),
+                        lambda: llm().size() if llm() else 0.0, lambda: getattr(llm(), "used", 0.0),
+                        lambda: getattr(llm(), "idling", False), lambda: bool(llm() and llm().release()))
+
+    def _in_use(self, model):
+        """Whether another program's call is using this model."""
+        pages = self._hub_pages()
+        return bool(pages and hasattr(pages, "in_use") and pages.in_use(model))
+
+    def _asr_idle(self):
+        return not (self.recorder.active or self.starting or self.recording_voice or self.pending or self.running
+                    or self.driver.running or self._in_use("asr"))
+
+    def _release_asr(self):
+        release = getattr(self.engine, "release", None)
+        if not (release and self._asr_idle() and release()):
+            return False
+        self.refresh()
+        return True
+
+    def _voice_idle(self):
+        voice = getattr(self.reader.engine, "local", self.reader.engine)
+        return not (self.reader.active or self.reader.loading or getattr(voice, "busy", 0) or self._in_use("tts"))
+
+    def _release_voice(self):
+        release = getattr(getattr(self.reader.engine, "local", self.reader.engine), "release", None)
+        if not (release and self._voice_idle() and release()):
+            return False
+        self.refresh()
+        return True
 
     # ---------- state ----------
     @property
@@ -301,10 +370,15 @@ class App:
         except Exception:
             return "the read-aloud shortcut"
 
+    @property
+    def llm_loading(self):
+        return bool(self.llm and self.llm.loading)
+
     def shown_problem(self):
         """The problem the status line (status_text) shows right now, or None: one shows only when
         nothing else is going on (recording, a notice, reading, loading)."""
-        if self.recording_voice or self.recorder.active or self.pending or self.loading or self.reader.loading:
+        if self.recording_voice or self.recorder.active or self.pending or self.loading or self.reader.loading \
+                or self.llm_loading or self.driver.running:
             return None
         if (self.notice[0] and time.monotonic() - self.notice[1] < 30) or self.reader.active:
             return None
@@ -315,7 +389,7 @@ class App:
         if self.recording_voice:
             return "Recording your voice sample for reading aloud…"
         # what just happened, then what it's doing, then the worst problem (health.py), then ready
-        busy = self.recorder.active or self.pending or self.loading
+        busy = self.recorder.active or self.pending or self.loading or self.llm_loading
         if self.notice[0] and time.monotonic() - self.notice[1] < 30:
             return self.notice[0]
         if self.reader.active and not self.recorder.active:
@@ -326,6 +400,10 @@ class App:
             return f"Reading aloud… ({stop} to pause, Esc to stop)"
         if self.reader.loading and not self.recorder.active:
             return "Loading the voice model…"
+        if self.driver.running:
+            return f"mac-driver is listening ({self.driver.label()} to end it)"
+        if self.llm_loading and not (self.recorder.active or self.pending or self.loading):
+            return "Loading mac-driver's language model…"
         if not busy and (found := health.problems(self)):
             return found[0]["text"]  # shown_problem() says the same
         key = self.shortcut_label()
@@ -333,9 +411,9 @@ class App:
         double = self.cfg["shortcut"]["keys"].startswith("double:")
         stop = f"let go of {key}" if hold else f"tap {key.removesuffix(' ×2')} once" if double else f"press {key}"
         return {"listening": f"Listening… ({stop} to stop)",
-                "transcribing": "Transcribing…", "loading": "Loading model…",
+                "transcribing": "Transcribing…", "loading": "Loading the dictation model…",
                 "idle": f"Ready — {'hold' if hold else 'press'} {key} to dictate",
-                "off": "Model unloaded (loads on first use)"}.get(self.state, "")
+                "off": UNLOADED}.get(self.state, "")
 
     def snapshot(self):
         """Everything the settings page shows."""
@@ -347,7 +425,7 @@ class App:
                 "checks": self.checks,
                 "status": {"state": self.state, "text": self.status_text(), "loaded": self.engine.loaded,
                            "loaded_model": self.engine.loaded_model},
-                "settings": self.cfg, "shortcut_label": self.shortcut_label(),
+                "settings": self.cfg, "shortcut_label": self.shortcut_label(), "memory": self.budget.status(),
                 "shortcut_warnings": check(self.cfg["shortcut"]["keys"], self.cfg["shortcut"]["mode"])[1],
                 "model": model,
                 "permissions": perms, "login": osd.login_item(), "sounds": osd.sounds(),
@@ -357,6 +435,10 @@ class App:
                 "history": {"count": self.store.count() + len(self.memory_entries()), "version": self.store.version,
                             "file": str(self.store.path)},
                 "hub": self.hub_snapshot(),
+                "mac_driver": self.driver.snapshot(),
+                "llm_here": self.llm.snapshot() if self.llm else {"loaded": False, "loading": False, "engine": False, "model": "",
+                                                                  "memory_gb": None, "problem": "A part of mac-driver is missing",
+                                                                  "cannot_compress": False},
                 "plugins_on": self.plugins is not None,
                 "plugins_state": {pid: self.plugins.state(pid) for pid in list(self.plugins.plugins)} if self.plugins else {},
                 "log": str(osd.log_dir() / LOG_FILE)}
@@ -423,6 +505,8 @@ class App:
 
         def update():
             self.refresh_queued = False
+            if self._quitting:
+                return  # the icon is going (a model unloaded by quit tells the menu too)
             state = self.state
             if state != self.shown_state:
                 self.icon.icon = icon_image(state)
@@ -432,7 +516,7 @@ class App:
             self.icon.update_menu()
         osd.run_on_main(update)
 
-    def notify(self, text, ends=None, at_stop=True, of=None):
+    def notify(self, text, ends=None, at_stop=True, of=None, private=False):
         """A status message (didn't catch anything, not pasted…): the menu-bar menu keeps it 30 s, and
         - nothing recording or reading aloud: the pill shows it as a notice, VoiceOver reads it (the host;
           even with the pill off), and the lines of work behind it (transcribing, done) wait until it has
@@ -447,12 +531,12 @@ class App:
         it is the newest, the host is told its work ended first ("ended"), so it doesn't bring its
         transcribing back after the notice (a notice in the middle of work still going on gives way to it).
         of: the dictation the message is about when that isn't `ends` nor the recording in progress (an older
-        one's; NO_DICTATION: History, copying)."""
+        one's; NO_DICTATION: History, copying). private: its words stay out of the log."""
         with self.note_lock:  # kept or shown in one step: a stop or cancel taking its reason comes before or after
             collected = not self.recording_voice and self._collect(text, ends, of, at_stop)
             if not (self.recorder.active and self.unread_stays):  # a typing failure stays the menu's message too
                 self.notice = (text, time.monotonic())
-            log.info(f"notice: {text}")
+            log.info(f"notice: {'(not logged)' if private else text}")
             if self.recording_voice:
                 pass  # Settings → Speech records a voice sample: the menu only (no pill; VoiceOver would be recorded)
             elif collected:
@@ -538,7 +622,8 @@ class App:
         """Dictation `dictation` is the newest one, no longer recording, and nothing is read aloud: its pill
         lines may be drawn (an older one finishing draws nothing over a newer one, recording or being
         transcribed, nor over the sentence being read)."""
-        return dictation == self.session and not self.recorder.active and not self.starting and not self.reader.active
+        return (dictation == self.session and not self.recorder.active and not self.starting and not self.reader.active
+                and not self.driver.running)
 
     def _pill_done(self, dictation, state, text=""):
         """A transcription's last pill line (done with its words), only for the newest dictation."""
@@ -547,7 +632,8 @@ class App:
 
     def send_pill_style(self):
         """The pill's settings, with the dictation shortcut its key hints show (Stop …)."""
-        osd.pill_style({**self.cfg.get("pill", {}), "stop_key": self.shortcut_label()}, self.cfg["ui"].get("theme", "system"))
+        osd.pill_style({**self.cfg.get("pill", {}), "stop_key": self.shortcut_label(), "driver_key": self.driver.label()},
+                       self.cfg["ui"].get("theme", "system"))
 
     def _icon_ready(self, icon):
         """pystray's setup hook: runs once the menu-bar icon exists and its event loop is going — on a thread of its
@@ -594,6 +680,8 @@ class App:
             return log.info("read shortcut ignored: screen locked or Mac asleep")
         if self.reader.active:
             return self.reader.resume() if self.reader.paused else self.reader.pause()
+        if self.driver.running:
+            return self.notify(DRIVER_BUSY)
         if self.recording_voice:
             return self.notify("Finish recording the voice sample first")
         if self.recorder.active:
@@ -605,9 +693,11 @@ class App:
             with self.lock:  # dictation starts under this lock too: never both
                 if self.recorder.active or self.recording_voice or self.locked:
                     return log.info("read aloud dropped: a dictation started or the Mac locked meanwhile")
+                if self.driver.running:  # it started while the selection was being copied
+                    return self.notify(DRIVER_BUSY)
                 if not text.strip():
                     self._sound("error")
-                    return self.notify(f"Select some text first, then press {self.read_label()}")
+                    return self.notify("Select some text first" + (f", then press {self.read_label()}" if self.cfg["read"].get("keys") else ""))
                 if not self.reader.read(text):
                     return self.notify("Nothing to read in the selection")
                 if self.locked:  # sleep began just as it started (its stop of the reader came first): stopped too
@@ -623,12 +713,14 @@ class App:
         (a name from moods.json) that mood after it, at the speed a line with that mood reads at."""
         if self.recorder.active or self.recording_voice:
             raise ValueError("finish the dictation first")
+        if self.driver.running:
+            raise ValueError(DRIVER_BUSY)
         r = self.cfg["read"]
         sample = self.PREVIEW.get(r.get("language", "auto"), self.PREVIEW["english"])
         if self.is_locked():
             raise ValueError("the Mac is locked")
         if not mood:
-            started = self.reader.read(sample)
+            started = self._read_unless_driving(self.reader.read, sample)
             if self.locked:  # sleep began just as it started (its stop of the reader came first): stopped too
                 self.reader.stop()
             return started
@@ -637,9 +729,16 @@ class App:
         if tts.voice_age(r.get("voice", ""), r.get("voices_dir", "")) not in tts.mood_ages(r.get("voices_dir", ""))[mood]:
             raise ValueError(f"the mood {mood!r} is not for this voice's age")
         how, pace = tts.part_way(None, mood, None, None, r)
-        self.reader.read_parts([(sample, None, how, pace)])
+        self._read_unless_driving(self.reader.read_parts, [(sample, None, how, pace)])
         if self.locked:  # (as above)
             self.reader.stop()
+
+    def _read_unless_driving(self, read, what):
+        """read(what), in one step with mac-driver's start (it takes self.lock too): never read into a session."""
+        with self.lock:
+            if self.driver.running:
+                raise ValueError(DRIVER_BUSY)
+            return read(what)
 
     def record_voice(self, seconds=8):
         """Settings → Speech → Record: your voice for 'seconds', its words written down by the
@@ -649,6 +748,8 @@ class App:
         with self.lock:
             if self.recorder.active or self.recording_voice:
                 raise ValueError("finish the dictation first")
+            if self.driver.running:
+                raise ValueError(DRIVER_BUSY)
 
             def take():
                 self.recording_voice = True
@@ -783,7 +884,9 @@ class App:
         """Like read_text, for several texts read in turn as one reading, each [(text, voice, persona)]
         in its own voice and persona (the browser: a story's narration in one, its speech in another)."""
         with self.lock:
-            if self.is_locked() or self.recorder.active or self.recording_voice:
+            if self.driver.running:
+                why = DRIVER_BUSY
+            elif self.is_locked() or self.recorder.active or self.recording_voice:
                 why = "Stop dictating first, then read aloud"
             elif not self.reader.read_parts(parts):
                 why = "Nothing to read in the selection"
@@ -796,7 +899,10 @@ class App:
 
     def read_again(self):
         if self.reader.last_parts and not self.recorder.active and not self.is_locked():
-            self.reader.read_parts(self.reader.last_parts)  # in the voices it was read in
+            with self.lock:  # as read_parts: never into a mac-driver session
+                if self.driver.running:
+                    return
+                self.reader.read_parts(self.reader.last_parts)  # in the voices it was read in
             if self.locked:  # sleep began just as it started (its stop of the reader came first): stopped too
                 self.reader.stop()
 
@@ -837,6 +943,8 @@ class App:
 
     def mic_using(self):
         """Who of the app's own is using the microphone now, or None (a plugin may then take it alone)."""
+        if self.driver.running:
+            return "mac-driver"
         if self.recorder.active or self.recording_voice or self.starting or self.mic_lock.locked():
             return f"{NAME}'s own recording"
         return None
@@ -848,6 +956,8 @@ class App:
         return None
 
     def _start(self):
+        if self.driver.running:
+            return self.notify(DRIVER_BUSY)
         self.reader.stop()  # the microphone must not hear the speakers
         self._read_keyboard()  # your keyboard layout may have changed
         self.dictation_language = keyboard_choice(osd.keyboard_language(), self.cfg["engine"])
@@ -938,7 +1048,7 @@ class App:
             timer.daemon = True  # must not keep the process alive at Quit
             timer.start()
         if not self.engine.loaded and not self.loading:
-            self.jobs.put(("load", None))  # load while the user is still speaking
+            self.jobs.put(("load", "press"))  # load while the user is still speaking
         typing = {"live": "instant"}.get(self.cfg["dictation"].get("typing"), self.cfg["dictation"].get("typing"))
         if typing in ("instant", "steady") and field != "none":  # not a text box: copy at the end instead
             self._start_live(typing)
@@ -1025,11 +1135,43 @@ class App:
             self.memory_no += 1
             mine["mem"] = f"m{self.memory_no}"
         self.history.append(mine)
-        for old in list(self.history)[:-HISTORY_AUDIO]:
-            old["audio"] = None
+        self._trim_history()
         self.store.touch()  # the History page redraws with the right Transcribe again buttons
         self.refresh()
         return entry is not None, mine
+
+    def _owed(self, e):
+        """Its recording is all there is of what was said: the transcription failed, or sleep cut it off before any (Esc
+        is the owner's own choice), and the recording isn't on disk."""
+        return (e.get("audio") is not None and (e["text"].endswith(FAILED_TEXT)
+                                                or e["text"] == UNTRANSCRIBED and e.get("note") == SLEPT_NOTE)
+                and not (e.get("id") and self.store.has_recording(e["id"])))
+
+    def _trim_history(self):
+        """The recent list back to HISTORY entries, the newest HISTORY_AUDIO recordings kept. One still owed keeps its
+        entry and recording whatever comes after it (up to OWED_BYTES, and never the newest); the others make way."""
+        entries = list(self.history)
+        owed = [e for e in entries if self._owed(e)]
+        held = sum(e["audio"].nbytes for e in owed)
+        while len(owed) > 1 and held > OWED_BYTES:
+            e = owed.pop(0)
+            held -= e["audio"].nbytes
+            e["audio"] = None
+        mine = {id(e) for e in owed}  # (by identity: comparing entries would compare their recordings)
+        others = [e for e in entries if id(e) not in mine]
+        for e in others[:-HISTORY_AUDIO]:
+            e["audio"] = None
+        spare = [e for e in others if e is not entries[-1]][:max(0, len(entries) - HISTORY)]
+        for old in spare:
+            del self.history[next(i for i, e in enumerate(self.history) if e is old)]
+
+    def _kept_words(self, entry):
+        """What to say about a failed dictation's recording, only once it is kept (entry: the recent list's)."""
+        if entry and entry.get("id") and self.store.has_recording(entry["id"]):
+            return " The recording is in History."
+        if entry and entry.get("audio") is not None:
+            return " Not saved — the recording stays until a restart."
+        return ""
 
     def prune_history(self):
         """Old entries out of the history; the recent list drops them too."""
@@ -1246,6 +1388,7 @@ class App:
             live = self.live if active else stopping[1] if stopping else None  # neither (a voice sample: no dictation)
             number = self.recording_no  # (the dictation recording now: read here, not after the wait below)
         recording = active or stopping is not None  # (a stop from now on is the race below, never a lost one)
+        self.driver.stop()  # nothing drives a Mac that nobody is at
         finishing = [s for s in self.running if not s.cancelled]  # sleep and lock both come: once is enough
         for s in finishing:  # all at once, the recording one too: no more typing (its recording is kept by
             s.slept = True   # whichever of cancel(), _stop, the worker or the lines below has it first — History
@@ -1335,9 +1478,13 @@ class App:
         self._sound("stop")
         seconds = len(audio) / SAMPLE_RATE
         silent = not live and self._silent(audio)
+        if live and getattr(live, "broke", False):  # it failed before this stop: its recording is kept here, before
+            self._keep(live, audio, FAILED_TEXT)     # anything is said about it
         with self.note_lock:  # its own reason given while it recorded (its microphone closing too) is taken and its
             self.live = None  # notice shown at once: a message from now on comes after it
             own = self._take_notes()
+            if own and live and own == getattr(live, "why", None):  # no room for the model: said while you spoke
+                own += self._kept_words(getattr(live, "entry", None))
             if live and live in self.running and not getattr(live, "failed", False) and not live.cancelled:  # at once: a key pressed from now on is placed after all of this audio
                 # the pill first: a short dictation is done as soon as it stops, and its "done" must come last
                 osd.hud("loading" if not self.engine.loaded else "transcribing")
@@ -1359,8 +1506,6 @@ class App:
                 self._caught_nothing(of=self.session)
         if shown:
             self.refresh()
-        if live and getattr(live, "broke", False):  # it failed before this stop: its recording is kept here
-            self._keep(live, audio, FAILED_TEXT)
         if live:
             return
         if silent:
@@ -1446,17 +1591,17 @@ class App:
         while (job := self.jobs.get()) is not None:
             kind, arg = job
             try:
-                if kind == "load" and (not self.engine.loaded or self.engine.loaded_model != self.cfg["engine"]["model"]):
+                if kind == "load" and arg == "start":
+                    self._load_at_start()
+                elif kind == "load" and (not self.engine.loaded or self.engine.loaded_model != self.cfg["engine"]["model"]):
                     self.loading = True
                     self.refresh()
                     t = time.time()
                     self.engine.load()
                     log.info(f"model loaded in {time.time() - t:.1f}s: {self.cfg['engine']['model']}")
                 elif kind == "unload":
-                    minutes = self.cfg["engine"].get("unload_after_minutes", 0)
-                    if arg != "idle" or not minutes or time.monotonic() - self.last_used > minutes * 60:
-                        self.engine.unload()  # the owner's unload always; the idle one only if still idle (the
-                        log.info("model unloaded")  # hub's calls count as use)
+                    self.engine.unload()
+                    log.info("model unloaded")
                 elif kind == "transcribe":
                     self._transcribe(arg)
                 elif kind == "live":
@@ -1508,20 +1653,27 @@ class App:
                         self.engine.transcribe(noise)
                 self.error = ""
             except Exception as e:
-                log.exception(f"{kind} failed")
-                self.error = f"{kind}: {e}"
-                self._sound("error")
-                with self.note_lock:  # decided and said in one step: a stop takes its messages before or after
-                    if kind == "live":
-                        arg.failed = True  # a stop from now on doesn't wait for it
-                        arg.concluded = self.live is not arg  # failed after its stop: that message stands (while
-                        # recording it goes to the hint row and is shown as you stop)
-                    if kind in ("transcribe", "live", "again") and not getattr(arg, "cancelled", False):  # Esc, sleep: quiet
-                        self.notify("Transcribing failed — Settings → Troubleshoot",
-                                    ends=arg[5] if kind == "transcribe" else getattr(arg, "dictation", None),
-                                    of=NO_DICTATION if kind == "again" else None)
-                        if kind == "live" and self.live is arg:  # while you speak: nothing more is typed, and the
-                            self.unread_stays = True        # stop says so, whatever message comes after
+                why = refusal(e)  # no room for the model: that sentence is what the owner is told
+                if why and kind == "load" and arg == "press":  # ahead of a dictation, whose own job tries again and
+                    log.info(f"model not loaded at the key press: {why}")  # tells: one sound, one message
+                else:
+                    log.exception(f"{kind} failed")
+                    self.error = why or f"{kind}: {e}"
+                    self._sound("error")
+                    with self.lock, self.note_lock:  # decided and said in one step: a stop takes its messages before or
+                        if kind == "live":           # after (this order: _stop holds lock as it takes note_lock)
+                            arg.failed = True  # a stop from now on doesn't wait for it
+                            arg.concluded = self.live is not arg  # failed after its stop: that message stands (while
+                            arg.why = why  # recording it goes to the hint row and is shown as you stop)
+                        if (kind in ("transcribe", "live", "again") or why and kind == "load") \
+                                and not getattr(arg, "cancelled", False):  # Esc, sleep: quiet
+                            kept = (getattr(e, "kept", "") if kind == "transcribe" else
+                                    self._kept_words(getattr(arg, "entry", None)) if kind == "live" else "")
+                            self.notify(why + kept if why else "Transcribing failed — Settings → Troubleshoot",
+                                        ends=arg[5] if kind == "transcribe" else getattr(arg, "dictation", None),
+                                        of=NO_DICTATION if kind == "again" else None)
+                            if kind == "live" and self.live is arg:  # while you speak: nothing more is typed, and the
+                                self.unread_stays = True        # stop says so, whatever message comes after
             finally:
                 self.loading = False
                 if kind == "live":
@@ -1537,6 +1689,42 @@ class App:
                         if kind != "again":
                             self.working.discard(arg[5] if kind == "transcribe" else getattr(arg, "dictation", None))
                 self.refresh()
+
+    def load_at_start(self):
+        """Dictation and the voice, on their workers: the icon, keyboard and server don't wait."""
+        if self.cfg["memory"].get("load_at_start", True):
+            self.jobs.put(("load", "start"))
+
+    def _load_at_start(self):
+        """[memory] load_at_start: dictation, then the voice, as far as they fit without unloading anything."""
+        try:
+            path = self.cfg["engine"].get("model") or ""
+            info = models.describe(Path(path).expanduser()) if path else None
+            via = getattr(self.engine, "via", None)
+            if via is not None and via.hub.settings.asr[:1] != ["mac"]:
+                log.info("dictation model not loaded at start: dictation runs on another machine")
+            elif not info or not info["runner"]:
+                log.info("dictation model not loaded at start: none that runs here is chosen")
+            elif not self.engine.loaded:
+                self.loading = True
+                self.refresh()
+                t = time.time()
+                with self.budget.background():
+                    self.engine.load()
+                log.info(f"model loaded in {time.time() - t:.1f}s: {path}")
+        except NoRoom as e:
+            log.info(f"dictation model not loaded at start: {e}")
+        finally:
+            self.loading = False
+            self._load_voice_at_start()
+
+    def _load_voice_at_start(self):
+        """On the reader's own thread, after the dictation model (whose room is then already taken)."""
+        model = str(self.cfg["read"].get("model") or "")
+        if model and (Path(model).expanduser() / "config.json").is_file():
+            self.reader.load(quietly=self.budget.background)
+        else:
+            log.info("voice model not loaded at start: none is chosen")
 
     def _run_live(self, session):
         self.last_used = time.monotonic()
@@ -1613,12 +1801,13 @@ class App:
         self.last_used = time.monotonic()
         try:
             if not self.engine.loaded:
-                self.engine.load()  # the indicator already says "Loading model…"
+                self.engine.load()  # the indicator already says "Loading the dictation model…"
             if self._newest(dictation):  # a newer dictation keeps its pill
                 osd.hud("transcribing")
             r = self.engine.transcribe(audio, language=language, strict=language is not None)
-        except Exception:  # the model failed to load or to transcribe
-            self.remember(FAILED_TEXT, audio, language, app=target)  # kept: Transcribe again can still make it text
+        except Exception as e:  # the model failed to load or to transcribe
+            entry = self._remember(FAILED_TEXT, audio, language, app=target)[1]  # kept: Transcribe again can still
+            e.kept = self._kept_words(entry)                                       # make it text
             raise
         log.info(f"{r.audio_s}s audio -> {len(r.text)} chars in {r.secs}s, language {r.language}"
                  + (", repeat loop cut" if r.cut else "") + (", ran to the token budget" if r.capped else "")
@@ -1682,7 +1871,7 @@ class App:
 
     def memory_entries(self):
         """Recent dictations History on disk doesn't have (History off, a failed write) whose recording is still
-        kept here — the newest 3, until a restart: Settings → History lists them first, to copy or transcribe again.
+        kept here — the newest 3 and every one not yet text, until a restart: Settings → History lists them first, to copy or transcribe again.
         Newest first, as History.list's entries ("mem": true; their id is the recent list's m1, m2…)."""
         rows = []
         for e in reversed(list(self.history)):
@@ -1727,18 +1916,18 @@ class App:
         self.notify("Copied — press ⌘V to paste", of=NO_DICTATION)
 
     def housekeeping(self):
-        """Every second: notice newly granted permissions; every IDLE_CHECK_S seconds: idle unload."""
+        """Every second: notice newly granted permissions; every IDLE_CHECK_S seconds: the memory budget."""
         tick = 0
         while True:
             time.sleep(1)
             tick += 1
             if tick % 5 == 0:
                 osd.run_on_main(osd.refresh_paste_key)  # keyboard layout APIs want the main thread
-                if self.muted_others and not self.recorder.active and self.unmute_tries < 6:
+                if self.muted_others and not self.recorder.active and not self.driver.running and self.unmute_tries < 6:
                     self.unmute_tries += 1  # an earlier unmute timed out: try again, outside the lock
                     if osd.output_muted(False) is not None:
                         with self.lock:
-                            if not self.recorder.active:
+                            if not self.recorder.active and not self.driver.running:
                                 self.muted_others = False
                                 self.mute_marker.unlink(missing_ok=True)
             if tick % 60 == 30 and (n := osd.tap_trouble(60)) >= 3:
@@ -1756,16 +1945,14 @@ class App:
                     self.refresh()
             self.check_permissions()
             if tick % IDLE_CHECK_S == 0:
-                self.reader.unload_if_idle()
-                minutes = self.cfg["engine"].get("unload_after_minutes", 0)
-                if minutes and self._hub_pages() is not None:
-                    self._hub_pages().unload_ocr(minutes * 60)  # the page reader a hub call started
+                try:
+                    self.budget.housekeeping()  # memory pressure, a lowered limit
+                except Exception:
+                    log.exception("the memory check failed")
             if tick % 3600 == 5:  # soon after start, then hourly
                 self.prune_history()
-            minutes = self.cfg["engine"].get("unload_after_minutes", 0)
-            if tick % IDLE_CHECK_S == 0 and minutes and self.engine.loaded and not self.pending \
-                    and not self.recorder.active and time.monotonic() - self.last_used > minutes * 60:
-                self.jobs.put(("unload", "idle"))
+            if tick % 60 == 0 and self.llm:
+                self.llm.idle()
 
     # ---------- settings ----------
     def pill_spot(self, *words):
@@ -1792,9 +1979,15 @@ class App:
         same = self.cfg.get(section, {}).get(key) == value
         self.cfg[section][key] = value
         config.set_value(section, key, value)
-        log.info(f"setting [{section}] {key} = {value!r}")
+        private = section == "mac_driver" and isinstance(value, list)  # the owner's own words, apps and sites
+        log.info(f"setting [{section}] {key} = {f'{len(value)} of them' if private else repr(value)}")
         if section == "shortcut" or (section, key) == ("read", "keys"):
             self.start_keyboard()
+        if section == "mac_driver" and key in ("keys", "on"):
+            if key == "on" and not value:
+                self.driver.stop()
+            self.start_keyboard()
+            self.send_pill_style()
         if (section, key) == ("history", "keep_days"):
             self.prune_history()  # a shorter time applies now
         if (section, key) == ("read", "models_dir"):
@@ -1857,6 +2050,15 @@ class App:
                     extra.append((rk, self.on_read, lambda: self.reader.active))  # Fn ×2 to read, one tap to pause or go on
                 except Exception as e:
                     log.warning(f"read-aloud shortcut {read_keys!r} not used: {e}")
+            drive = self.cfg["mac_driver"]
+            if drive.get("on") and drive.get("keys"):
+                try:
+                    dk = check(drive["keys"])[0]
+                    if dk == check(s["keys"], s["mode"])[0] or any(dk == check(e[0])[0] for e in extra):
+                        raise ValueError("another shortcut uses it too")
+                    extra.append((dk, self.driver.toggle, lambda: self.driver.running))
+                except Exception as e:
+                    log.warning(f"mac-driver shortcut {drive['keys']!r} not used: {e}")
             self.keyboard = Keyboard(s["keys"], s["mode"], self.on_shortcut, self.stop, s["double_tap_ms"], osd,
                                      extra=extra, single_when=lambda: self.recorder.active)  # one tap stops
             self.keyboard.on_user_key = self.user_key
@@ -1872,6 +2074,7 @@ class App:
             threading.Thread(target=self.reader.stop, daemon=True).start()
         if key == "escape" and self.recorder.active and not self.recording_voice:
             self.escape_dictation()
+        self.driver.user_key(key)
         for s in list(self.running):
             s.user_typed(key)
 
@@ -1970,17 +2173,28 @@ class App:
         if (why := checks.weights_problem(folder)):
             return {"ok": False, "why": f"{info['name']}: {why} — download it again"}
         was = self.engine.loaded
-        need = sum(f.stat().st_size for f in folder.glob("*.safetensors")) / 1e9 * checks.MEMORY_MARGIN
-        free = osd.free_memory_gb()
-        if free is not None and need > free:
+        need = estimate(folder)
+        try:  # beside the current model first; other idle models may go to make room
+            room = self.budget.take("trial", need, info["name"], keep=("asr",))
+        except NoRoom as e:
             if was and not unload_current:
-                return {"ok": False, "needs_unload": True,
-                        "why": f"{info['name']} needs about {need:.1f} GB; {free:.1f} GB is free beside the current model"}
+                return {"ok": False, "needs_unload": True, "why": f"{info['name']} doesn't fit beside the current model: {e.detail}"}
             self.engine.unload()
-            free = osd.free_memory_gb()
-            if free is not None and need > free:
+            try:
+                room = self.budget.take("trial", need, info["name"], unloaded=was)
+            except NoRoom as e:
                 self._back_to(was)
-                return {"ok": False, "why": f"Not enough memory for {info['name']}: about {need:.1f} GB needed, {free:.1f} GB free"}
+                return {"ok": False, "why": str(e)}
+        try:
+            result = self._trial(info, folder)
+        finally:
+            self.budget.done(room)  # before the current model comes back: it needs the trial's room
+        if not result["ok"]:
+            self._back_to(was)
+        return result
+
+    def _trial(self, info, folder):
+        """The test itself, its room reserved (_try_model)."""
         trial = Engine({**self.cfg["engine"], "model": info["path"], "backend": info["runner"], "hotwords": []}, {})
         try:
             speech, note = osd.speak_audio(checks.TEST_SENTENCE), ""
@@ -1994,7 +2208,6 @@ class App:
             r = trial.transcribe(speech, language="English", script_name="as_is")
         except Exception as e:
             trial.unload()
-            self._back_to(was)
             return {"ok": False, "why": f"{info['name']} failed to run: {e}"}
         finally:
             self.loading = False
@@ -2003,7 +2216,6 @@ class App:
             self.refresh()
         if not note and not checks.heard(r.text):
             trial.unload()
-            self._back_to(was)
             return {"ok": False, "why": f"{info['name']} heard “{r.text.strip()[:80]}” for “{checks.TEST_SENTENCE}”"}
         self.engine.unload()  # the tested model takes the current one's place, already loaded
         self.cfg["engine"].update(model=info["path"], backend=info["runner"])  # saved by the caller (Api.try_model)
@@ -2014,7 +2226,10 @@ class App:
     def _back_to(self, was_loaded):
         """After a failed test: the current model loaded again if it was."""
         if was_loaded and not self.engine.loaded:
-            self.engine.load()
+            try:
+                self.engine.load(unloaded=True)
+            except Exception:  # the test's own reason is what is told; the next dictation tries again
+                log.exception("the current model couldn't be loaded again after the test")
 
     def opening_pane(self):
         """At start: the light checks first (quick: files, memory, the bridge), so a red only they can
@@ -2062,6 +2277,7 @@ class App:
 
     def restart(self):
         log.info("restarting")
+        self.driver.close()
         if self.keyboard:
             self.keyboard.stop()
         if HOSTED:  # the host starts a fresh backend; exec-in-place would lose the menu-bar icon
@@ -2075,6 +2291,12 @@ class App:
             return
         self._quitting = True
         log.info("quit")
+        self.driver.close()
+        if self.llm:
+            try:
+                self.llm.unload()
+            except Exception:
+                log.exception("unloading the language model failed")
         self.harness.stop()
         self.reader.close()
         self._unmute_others()
@@ -2094,19 +2316,20 @@ class App:
             os._exit(0)
 
     def model_memory(self):
-        """{"asr", "tts"}: the resident memory (GB) of each loaded model's worker process, None when
-        that model isn't loaded (or runs in this process, as a test's stand-in does)."""
-        def gb(holder):
-            worker = getattr(holder, "worker", None)
-            if worker is None or not worker.alive:
+        """{"asr", "tts", "ocr", "llm"}: the resident memory (GB) of each loaded model's worker process (the language
+        model's own word for it), None when that model isn't loaded (or runs in this process, as a test's stand-in does)."""
+        def gb(worker):
+            if worker is None or not getattr(worker, "alive", False) or not getattr(worker, "pid", None):
                 return None
             try:
                 import psutil
                 return round(psutil.Process(worker.pid).memory_info().rss / 1e9, 2)
             except Exception:
                 return None
-        return {"asr": gb(getattr(self.engine, "runner", None)) if self.engine.loaded else None,
-                "tts": gb(self.reader.engine) if self.reader.resident else None}
+        return {"asr": gb(getattr(getattr(self.engine, "runner", None), "worker", None)) if self.engine.loaded else None,
+                "tts": gb(getattr(self.reader.engine, "worker", None)) if self.reader.resident else None,
+                "ocr": gb(getattr(getattr(self._hub_pages(), "_ocr", None), "worker", None)),
+                "llm": self.llm.memory_gb if self.llm and self.llm.loaded else None}
 
     def _hub_pages(self):
         """This Mac's models as the hub uses them (its page reader lives there), or None without a hub."""
@@ -2117,6 +2340,9 @@ class App:
     def unload_all(self):
         """Every loaded model goes (dictation and voice; a reading stops first): their workers end and
         give the memory back. Each loads again on first use."""
+        self.driver.stop()
+        if self.llm and self.llm.loaded:
+            threading.Thread(target=self.llm.unload, daemon=True).start()
         if self.reader.active:
             self.reader.stop(keep=False)  # (its speaker closes as it ends, not kept on)
         if self.reader.resident:
@@ -2131,39 +2357,126 @@ class App:
     def unload_label(self):
         """The menu's unload item, with what it frees when the workers' memory is known."""
         free = sum(gb for gb in self.model_memory().values() if gb)
-        return f"Unload all models (free {free:.1f} GB)" if free else "Unload all models"
+        return f"Unload all (free {free:.1f} GB)" if free else "Unload all"
+
+    @staticmethod
+    def _keys(table):
+        """A shortcut as a menu row ends with it, or "" when none is set."""
+        try:
+            return f"  ({describe(table['keys'], osd.MAC)})" if table.get("keys") else ""
+        except Exception:
+            return ""
+
+    def menu_status(self):
+        """The menu's first line: status_text(), without the shortcut the row below shows."""
+        text = self.status_text()
+        return "Ready" if text.startswith("Ready — ") or text == UNLOADED else text
+
+    def last_dictation(self):
+        """The newest dictation's words, or "" (one that failed or was cut off before any word has none)."""
+        for e in reversed(list(self.history)):
+            text = (e.get("text") or "").removesuffix(FAILED_TEXT).removesuffix(UNTRANSCRIBED).strip()
+            if text:
+                return text
+        return ""
+
+    def copy_last(self):
+        text = self.last_dictation()
+        if text:
+            osd.copy_text(text)
+            self.notify("Copied — press ⌘V to paste" if osd.MAC else "Copied — press Ctrl+V to paste", of=NO_DICTATION)
+
+    def _read_selection(self):
+        time.sleep(MENU_GONE_S)  # the menu closes, and the app you were in has its selection again
+        self.on_read()
+
+    def _models(self):
+        """The menu's Models rows: (name, loaded, loading, its memory's key, load or None, unload, may be clicked)."""
+        pages, llm = self._hub_pages(), self.llm
+        busy = lambda key: bool(pages and hasattr(pages, "in_use") and pages.in_use(key))  # by another program
+        rows = [("Dictation", self.engine.loaded, self.loading, "asr", lambda: self.jobs.put(("load", None)),
+                 lambda: self.jobs.put(("unload", None)), not (self.loading or self.recorder.active or self.pending or self.driver.running or busy("asr"))),
+                ("Reading aloud", self.reader.resident, self.reader.loading, "tts", self.reader.load, self.reader.unload,
+                 not (self.reader.loading or self.reader.active or busy("tts"))
+                 and bool(self.reader.resident or self.cfg["read"].get("model")))]
+        if pages:
+            rows.append(("Reading pages", bool(pages.ocr_loaded), False, "ocr", None, pages.unload_ocr,
+                         bool(pages.ocr_loaded) and not busy("ocr")))
+        if llm:
+            rows.append(("Language model for mac-driver", llm.loaded, llm.loading, "llm", self._load_llm, llm.unload,
+                         not self.driver.running and bool(llm.loaded or llm.loading or self.cfg["llm"].get("model"))))
+        return rows
+
+    def _load_llm(self):
+        try:
+            self.llm.load()
+        except Exception as e:  # its own words: no engine, no model, too little memory
+            log.warning(f"the language model didn't load: {e}")
+            self._sound("error")
+            self.notify(str(e), of=NO_DICTATION)
+
+    def _model_row(self, name):
+        row = lambda: next((r for r in self._models() if r[0] == name), None)
+
+        def text(item):
+            _, loaded, loading, key, *_ = row() or (name, False, False, "", None)
+            gb = self.model_memory().get(key) if loaded else None
+            return name + (": loading…" if loading else f": {gb:.1f} GB" if gb else "")
+
+        def click():
+            _, loaded, loading, _, load, unload, usable = row() or (None,) * 7
+            if usable and (do := unload if loaded or loading else load):
+                threading.Thread(target=do, daemon=True).start()  # may wait for the model: never on the menu's thread
+        return pystray.MenuItem(text, action(click), checked=lambda item: bool((row() or (0, 0))[1]),
+                                visible=lambda item: row() is not None, enabled=lambda item: bool((row() or (0,) * 7)[6]))
 
     def menu(self):
-        """What is used from the menu bar; the rest is in Settings. The status line opens Troubleshoot
-        when something is wrong (it shows the worst problem then)."""
+        """What is used from the menu bar; the rest is in Settings. The rows stay where they are and change their words
+        (Start / Stop, Read / Pause / Go on); more rows only while there is something to cancel, stop or see to. The status
+        line opens Troubleshoot when something is wrong (it shows the worst problem then)."""
         M, S = pystray.MenuItem, pystray.Menu.SEPARATOR
         wrong = lambda item: self.shown_problem() is not None  # it shows a problem: a click opens the fix
+        thread = lambda fn, **kw: action(lambda: threading.Thread(target=fn, kwargs=kw, daemon=True).start())
+
+        def reading():
+            if self.reader.active:
+                return self.reader.resume() if self.reader.paused else self.reader.pause()
+            threading.Thread(target=self._read_selection, daemon=True).start()  # it waits, and may press ⌘C
+
+        def any_model(item):
+            return any(loaded for _, loaded, *_ in self._models())
         return pystray.Menu(
-            M(lambda item: self.status_text() + (" — fix…" if wrong(item) else ""),
+            M(lambda item: self.menu_status() + (" — fix…" if wrong(item) else ""),
               action(self.open_settings, "troubleshoot"), enabled=wrong),
-            M(lambda item: "■ Stop dictation" if self.recorder.active else "● Start dictation",
-              action(self.toggle), default=True),
             M(lambda item: f"⚠ {self.slept_count} dictation{'' if self.slept_count == 1 else 's'} cut off by sleep "
               "— History…", action(self.open_settings, "history"),
               visible=lambda item: self.slept_count > 0),
-            M("✕ Cancel — type nothing more",  # keep_audio: in History, as Esc — saved off the menu's thread, as Esc
-              action(lambda: threading.Thread(target=self.cancel, kwargs={"keep_audio": True}, daemon=True).start()),
-              visible=lambda item: self.recorder.active),
             S,
-            M(lambda item: f"▶ Go on reading ({self.read_label()})" if self.reader.paused
-              else f"⏸ Pause reading ({self.read_label()})",
-              action(lambda: self.reader.resume() if self.reader.paused else self.reader.pause()),
-              visible=lambda item: self.reader.active),
-            M("■ Stop reading (Esc)", action(self.reader.stop), visible=lambda item: self.reader.active),
-            M("▶ Read again", action(self.read_again),
+            M(lambda item: ("Stop dictation" if self.recorder.active else "Start dictation") + self._keys(self.cfg["shortcut"]),
+              action(self.toggle), default=True),
+            M(lambda item: ("Read selected text" if not self.reader.active else "Go on reading" if self.reader.paused
+                            else "Pause reading") + self._keys(self.cfg["read"]), action(reading)),
+            M(lambda item: ("Stop mac-driver" if self.driver.running else "Start mac-driver") + self._keys(self.cfg["mac_driver"]),
+              thread(self.driver.toggle),  # (its start opens the microphone and asks the app: not on the menu's thread)
+              visible=lambda item: self.driver.running or bool(osd.MAC and self.cfg["mac_driver"].get("on"))),
+            # below the three that stay where they are: only while there is something to cancel, stop or read again
+            M("Cancel dictation: type nothing more",  # keep_audio: in History, as Esc — saved off the menu's thread, as Esc
+              thread(self.cancel, keep_audio=True), visible=lambda item: self.recorder.active),
+            M("Stop reading  (Esc)", action(self.reader.stop), visible=lambda item: self.reader.active),
+            M("Read again", action(self.read_again),
               visible=lambda item: bool(self.reader.last_text) and not self.reader.active),
             S,
-            M("Settings…", action(self.open_settings)),
-            M(lambda item: self.unload_label(), action(self.unload_all),
-              visible=lambda item: self.engine.loaded or self.reader.resident
-              or bool(self._hub_pages() and self._hub_pages().ocr_loaded)),
+            M("Copy last dictation", action(self.copy_last), enabled=lambda item: bool(self.last_dictation())),
+            M("History…", action(self.open_settings, "history")),
+            M("Models", pystray.Menu(
+                *(self._model_row(name) for name in ("Dictation", "Reading aloud", "Reading pages", "Language model for mac-driver")),
+                S,
+                M(lambda item: self.unload_label(), thread(self.unload_all), enabled=any_model),
+                S,
+                M(f"{NAME} v{__version__}", None, enabled=False))),
             S,
-            M(f"Restart (v{__version__})", action(self.restart)),
+            M("Settings…", action(self.open_settings)),
+            M("Restart", action(self.restart)),
             M(f"Quit {NAME}", action(self.quit)),
         )
 
@@ -2176,8 +2489,6 @@ class App:
         osd.run_on_main(osd.refresh_paste_key)  # runs once the main loop starts
         threading.Thread(target=self.worker, daemon=True).start()
         threading.Thread(target=self.housekeeping, daemon=True).start()
-        if self.cfg["engine"].get("load_at_start", False):
-            self.jobs.put(("load", None))  # otherwise it loads on the first dictation
         self.start_keyboard()
         try:
             self.api_socket.start()
@@ -2185,6 +2496,7 @@ class App:
             log.warning(f"API socket unavailable ({e}); other programs and the browser can't reach {NAME}")
         self.hub = hub_app.start(self)  # also puts Waudio's own dictation and read-aloud on its routes
         self.plugins = plugin_app.start(self)
+        self.load_at_start()
         if HOSTED:
             osd.say(f"WAUDIO_URL={self.server.url()}")  # host re-points an open window
             osd.HOST_COMMANDS["open_settings"] = self.open_settings   # app opened again while running

@@ -17,6 +17,7 @@ KINDS = {
                                  # route's next backend may, and this one isn't cooled down for it
     "reserved": (503, True),  # the owner keeps the model server's GPU free for other work: the next backend answers,
                               # and the model server isn't cooled down (its CPU services still answer)
+    "no_room": (503, True),   # this Mac's memory budget refused the load: the next backend may answer, nothing is rested
     "broken": (502, False),   # the answer failed after its first byte: never spliced with another backend's
 }
 

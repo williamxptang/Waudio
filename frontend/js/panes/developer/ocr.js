@@ -7,7 +7,7 @@ import { field, group, h, toast } from "../../ui.js";
 
 export const id = "ocr";
 export const title = "OCR";
-export const note = "Page reading: the harness reads test pages with an OCR setup, speaks them and hears them back, and scores every step.";
+export const note = "Page reading: the harness reads test pages with an OCR setup, speaks them and hears them back, and scores every step. Its models are outside Memory for models.";
 export const slice = (s) => [s.settings.ocr?.level, s.settings.ocr?.reader];
 
 const SETUPS = [["glm", "glm — GLM-OCR 4-bit (Mac, M1)"], ["paddle-vl", "paddle-vl — PaddleOCR-VL (comparison)"], ["ppocr", "ppocr — PP-OCRv6 small, CPU (Pi)"]];

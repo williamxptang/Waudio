@@ -732,9 +732,27 @@ assert errors == ["error"] and not rd.active and len(FakeEngine.spoken) <= 3 and
 # nothing sayable
 assert not r.read("--- ***")
 
-# idle unload
-eng.loaded = True; r.last_used = time.monotonic() - 120; r.unload_if_idle(); wait_until(lambda: not eng.loaded, what="the idle unload")
-assert not eng.loaded
+# "first sound after" counts from the request, the model's load included
+class Slow(FakeEngine):
+    def load(self):
+        time.sleep(0.6)
+        super().load()
+seen, was = Seen(), wlog.level
+wlog.addHandler(seen); wlog.setLevel(logging.INFO)
+rs = Reader(cfg, player_factory=player, engine=Slow(cfg))
+rs.read("Hello."); wait_until(lambda: any("first sound" in m for _, m in seen.rows) and not rs.active, what="the reading")
+wlog.removeHandler(seen); wlog.setLevel(was)
+took = [float(m.split()[-1].rstrip("s")) for _, m in seen.rows if m.startswith("first sound after")]
+assert len(took) == 1 and took[0] >= 0.6, took
+
+# no room for the voice model: the memory budget's own sentence reaches the owner
+from waudio.budget import NoRoom
+class Full(FakeEngine):
+    def load(self): raise NoRoom("the voice", "it needs about 6 GB", "Quit other apps.", "free")
+told = []
+rf = Reader(cfg, on_error=lambda k, m: told.append((k, m)), player_factory=player, engine=Full(cfg))
+rf.read("Hello."); wait_until(lambda: told and not rf.active, what="the refusal")
+assert told == [("error", "Not enough memory for the voice: it needs about 6 GB. Quit other apps.")], told
 
 # ---------- two shortcuts in one listener ----------
 fired = []
@@ -829,6 +847,10 @@ job = mac._host_line("WAUDIO_READ " + _json.dumps(["Line one.\nLine two, 第二�
 assert job is not None; job(); wait_until(lambda: a.reader.active and a.reader.last_text.startswith("Line one."), what="the Service's reading")
 assert a.reader.active and a.reader.last_text == "Line one.\nLine two, 第二行。"
 mac._host_line("WAUDIO_DO stop_reading\n")(); assert not a.reader.active
+stopped, had = threading.Event(), osd.HOST_COMMANDS.get("driver_stop")  # mac-driver's stop never waits behind another command
+osd.HOST_COMMANDS["driver_stop"] = stopped.set
+assert mac._host_line("WAUDIO_DO driver_stop\n") is None and stopped.wait(5), "queued"
+osd.HOST_COMMANDS.pop("driver_stop") if had is None else osd.HOST_COMMANDS.update(driver_stop=had)
 for bad in ("WAUDIO_READ not json\n", "WAUDIO_READ []\n", "WAUDIO_READ [42]\n", "WAUDIO_DO nothing\n"):
     assert mac._host_line(bad) is None, bad
 a.locked = True; mac._host_line("WAUDIO_READ " + _json.dumps(["Hi."]))(); assert not a.reader.active  # locked: nothing

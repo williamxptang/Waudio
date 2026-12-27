@@ -396,11 +396,16 @@ def clipboard_count():
     return NSPasteboard.generalPasteboard().changeCount()
 
 
+def types_as_keys(text):
+    """type_text would leave the clipboard alone."""
+    return _plain_layout and not any(c in text for c in "\n\r\t") and _front_app() not in KEYCODE_APPS
+
+
 def type_text(text):
     """Insert text at the cursor: typed as key events under a plain keyboard layout (returns None),
     else clipboard + ⌘V, which leaves our text on the clipboard — the caller restores the user's
     clipboard when done; returns the clipboard change count (see the output notes above)."""
-    if _plain_layout and not any(c in text for c in "\n\r\t") and _front_app() not in KEYCODE_APPS:
+    if types_as_keys(text):
         _post_text(text)
         return None
     pb = NSPasteboard.generalPasteboard()
@@ -665,7 +670,8 @@ def hud(state, detail=""):
     transcribing | loading | done (final text) | preview | sizing / sizing_done (a Settings slider
     dragged / let go) | reading (the sentence being read
     aloud) | notice (a message, read out by VoiceOver too; a long one keeps its start) | ended (the work
-    behind the pill is over: nothing comes back after a notice) | hide; any
+    behind the pill is over: nothing comes back after a notice) | driving (mac-driver is on: its state word \x01
+    the owner's words or the answer; it stays up until ended) | hide; any
     other state hides it. Never
     logged by the host (detail may be dictated text). Runs of white space become one space —
     the space between the confirmed words and the unfinished ones is kept — and long text keeps
@@ -948,6 +954,8 @@ def tray_tint(icon, on):
 # the in-process calls below are used.
 HOSTED = os.environ.get("WAUDIO_HOST") == "1"
 HOST_COMMANDS = {}  # `WAUDIO_DO <name>` from the host -> callable registered by app.py
+HOST_HEARD = {}  # the first word of any other line from the host ("WAUDIO_SEEN") -> fn(the rest of the line), called at
+                 # once on the reading thread: it must return quickly, and its line is never logged
 HOST_COMMANDS_READY = threading.Event()  # set by app.py once HOST_COMMANDS is filled in
                    # ("read" takes the text of `WAUDIO_READ`, from macOS Services)
 RESTART_CODE = 75   # exit code that makes the host start a fresh backend
@@ -1019,9 +1027,13 @@ def _host_line(line):
             return _when_ready("read", text)
     elif line.startswith("WAUDIO_ANSWER "):  # the owner's answer in the app's panel: heard at once
         _host_answer(line.split(" ", 1)[1])
+    elif (heard := HOST_HEARD.get(line.split(" ", 1)[0])) is not None:
+        heard(line.split(" ", 1)[1].rstrip("\n") if " " in line else "")
     elif line.startswith("WAUDIO_DO "):
         words = line.split()
-        if len(words) > 1:
+        if words[1:] == ["driver_stop"] and (stop := HOST_COMMANDS.get("driver_stop")):  # never behind another command
+            threading.Thread(target=stop, daemon=True, name="driver-stop").start()
+        elif len(words) > 1:
             return _when_ready(words[1], *words[2:])
     return None
 
@@ -1139,7 +1151,7 @@ def _ask_host(title, text, timeout_s, remember):
     if remember:  # a plugin's own label (its manifest): one plain line, short, no control or direction marks
         remember = " ".join("".join(ch for ch in str(remember) if ch.isprintable() and not 0x200E <= ord(ch) <= 0x202E
                                     and not 0x2066 <= ord(ch) <= 0x2069).split())[:48] or "Allow, and remember"
-    ask = {"shown": threading.Event(), "done": threading.Event(), "button": None}
+    ask = {"shown": threading.Event(), "done": threading.Event(), "button": None, "title": title}
     with _asks_lock:
         _asks[aid] = ask
     try:
@@ -1156,6 +1168,17 @@ def _ask_host(title, text, timeout_s, remember):
     finally:
         with _asks_lock:
             _asks.pop(aid, None)
+
+
+def end_ask(title):
+    """Takes back the app's panels with this title: whoever asked has gone. ask_owner says False, as for a Deny."""
+    with _asks_lock:
+        gone = [(aid, ask) for aid, ask in _asks.items() if ask["title"] == title]
+    for aid, ask in gone:
+        say(f"WAUDIO_ASK_END {aid}")
+        ask["button"] = None
+        ask["shown"].set()
+        ask["done"].set()
 
 
 def _host_answer(body):
@@ -1218,6 +1241,23 @@ def free_memory_gb():
         return pages * page / 1e9
     except (OSError, AttributeError, ValueError, subprocess.SubprocessError):
         return None
+
+
+def total_memory_bytes():
+    """The Mac's RAM in bytes, or None."""
+    try:
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def memory_pressure():
+    """macOS's own word: 1 normal, 2 warning, 4 critical; 1 when it doesn't say."""
+    try:
+        out = subprocess.run(["sysctl", "-n", "kern.memorystatus_vm_pressure_level"], capture_output=True, text=True, timeout=5)
+        return int(out.stdout.strip())
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 1
 
 
 def speak_audio(text):

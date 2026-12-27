@@ -128,6 +128,7 @@ class Router:
         trip = trip if trip is not None else {}
         trip["tried"] = tried = []
         other = None  # the last failure
+        full = None  # this Mac had no room: what the owner is told if nothing else answers
         way = self.route(service)
         for name, model in way["attempts"]:
             with self.lock:
@@ -154,12 +155,13 @@ class Router:
                     else:
                         self._let_go(name)
                     raise
-                if e.kind not in ("unsupported", "reserved"):  # neither rests the backend for its other calls
+                full = e if e.kind == "no_room" else full
+                if e.kind not in ("unsupported", "reserved", "no_room"):  # none rests the backend for its other calls
                     self._failed(name, e)
                 else:
                     self._let_go(name)
                 if (sink is not None and sink.started) or not self.settings.fallback:
-                    raise HubError("broken" if sink is not None and sink.started else e.kind, str(e), e.retry_after)
+                    raise HubError("broken" if sink is not None and sink.started else e.kind, str(e), e.retry_after) from e
                 log.info(f"hub: {service} on {name} failed ({e.kind}); trying the next backend")
                 continue
             except BaseException:  # a surprise: the backend isn't held for it
@@ -172,7 +174,7 @@ class Router:
             return out
         waiting = [x["until"] for x in way["skipped"] if x["reason"] in ("cooling", "trying_again") and x.get("until")]
         if other is not None:  # a backend that failed: its failure is the answer
-            raise other
+            raise full or other
         wait = min(waiting) - self.clock() if waiting else self.settings.cooldown_s
         raise HubError("busy", f"every backend for {service} failed a moment ago; try again in {wait:.0f} s", wait)
 

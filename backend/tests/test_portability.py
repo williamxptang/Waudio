@@ -14,6 +14,7 @@ from pathlib import Path
 PKG = Path(__file__).resolve().parents[1] / "waudio"
 sys.path.insert(0, str(PKG.parent))
 from waudio.engine import models  # noqa: E402
+from waudio.mac_driver import COMMANDS  # noqa: E402
 
 MAC_LIBS = {"mlx", "mlx_audio", "mlx_lm", "mlx_vlm", "AppKit", "Quartz", "Foundation", "objc", "PyObjCTools",
             "AVFoundation", "CoreAudio", "Cocoa", "ApplicationServices"}
@@ -34,8 +35,29 @@ def allowed(path):
     rel = path.relative_to(PKG)
     return (rel.parts[0] == "platforms" or rel == Path("browser_os/macos.py") or path in mac_runners()
             or rel == Path("engine/ocr/vlm.py")  # READER_RUNNER: macOS only (test_ocr_levels)
+            or rel == Path("mac_driver/qwen4.py")  # the worker of this Mac's own language model: runs only there (llm.py)
             or rel in (Path("priority.py"), Path("modelserver/priority.py")))  # wire_model only looks MLX up among loaded
     # modules, never imports it (test_priority); the model server's copy is the same code (test_modelserver_contract)
+
+
+def command_words(tree, commands):
+    """ids of the strings that are mac-driver's own command names ("open", "say"): compared with something, or in a
+    tuple of nothing but such names that is compared or a constant of the module. The same words anywhere else, as in
+    an argument list, are the shell's."""
+    ok = set()
+
+    def names(node):
+        parts = node.elts if isinstance(node, ast.Tuple) and len(node.elts) > 1 else [node]
+        if all(isinstance(p, ast.Constant) and p.value in commands for p in parts):
+            ok.update(map(id, parts))
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Compare):
+            for side in (n.left, *n.comparators):
+                names(side)
+    for n in tree.body:
+        if isinstance(n, ast.Assign) and isinstance(n.value, ast.Tuple):
+            names(n.value)
+    return ok
 
 
 def uses(path):
@@ -44,6 +66,8 @@ def uses(path):
     docs = {id(n.body[0].value) for n in ast.walk(tree)
             if isinstance(n, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
             and n.body and isinstance(n.body[0], ast.Expr) and isinstance(n.body[0].value, ast.Constant)}
+    if path.parent.name == "mac_driver":
+        docs |= command_words(tree, COMMANDS)
     found = []
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
@@ -127,8 +151,20 @@ off_the_mac_voice_models_say_why_and_load_no_library()
 off_the_mac_wbridge_starts_and_stops_nothing()
 files = sorted(PKG.rglob("*.py"))
 assert files and mac_runners(), "no source files or no macOS runner found"
+worker = PKG / "mac_driver" / "qwen4.py"  # allowed its libraries, and nothing else of the Mac's
+assert uses(worker) and all(what.startswith("mlx") or "mlx_vlm" in what for _, what in uses(worker)), uses(worker)
 leaks = {f"{p.relative_to(PKG)}:{line}": what for p in files if not allowed(p) for line, what in uses(p)}
 assert not leaks, "Mac-only code outside its places:\n  " + "\n  ".join(f"{k}  {v}" for k, v in sorted(leaks.items()))
+# in mac_driver "open" and "say" are command names, but a real call of the shell's is still seen
+import tempfile  # noqa: E402
+planted = Path(tempfile.mkdtemp()) / "mac_driver" / "planted.py"
+planted.parent.mkdir()
+for code, seen in (('if name in ("type", "say", "open"): pass', 0), ('A = ("open", "say")', 0), ('ok = name == "open"', 0),
+                   ('subprocess.run(["open", "-a", name])', 1), ('subprocess.run(("say", text))', 1), ('os.system("open")', 1),
+                   ('A = ["say", "hello"]', 1), ('A = ("open", "-a", "Mail")', 1), ('def f():\n    a = ("open", "say")\n    run(a)', 2),
+                   ('run("say -v Samantha")', 1), ('open("x")', 0)):
+    planted.write_text(code)
+    assert len(uses(planted)) == seen, (code, uses(planted))
 # and the check sees what it looks for: the places that may use them do
 assert uses(PKG / "platforms" / "macos.py") and uses(PKG / "browser_os" / "macos.py")
 print(f"portability checks: ok ({len(files)} files)")

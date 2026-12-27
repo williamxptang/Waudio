@@ -53,7 +53,7 @@ from ..hub.settings import SEARCH_KEY, server_label
 from ..hub.settings import BACKENDS, OLD_PROVIDER_NAME, WBRIDGE
 from .. import wbridge as wb
 
-SERVER_TIMEOUT_S = 6.0
+SERVER_TIMEOUT_S = B.SLOW_LINK_S
 
 
 def _server_call(base, method, path, body=None, timeout=SERVER_TIMEOUT_S, pin="", auth=None):
@@ -161,7 +161,7 @@ class HubApi:
         if hit and time.monotonic() - hit[0] < 60:
             return hit[1]
         try:  # its front door answers this from a copy even while the LLM starts
-            ms, models = _server_call(base, "GET", "/v1/models", timeout=3, pin=self._pin())
+            ms, models = _server_call(base, "GET", "/v1/models", pin=self._pin())
             name = (models.get("data") or [{}])[0].get("id") if ms == 200 and isinstance(models, dict) else None
         except ValueError:
             name = None

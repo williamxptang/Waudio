@@ -74,6 +74,9 @@ def the_scan_finds_a_delete():
 FOLDER_GONE = re.compile(r"\brmtree\s*\(|\brmSync\s*\(|\brmdirSync\s*\(|(?<![\w.])rm\s*\(|\.rm\s*\(|\brmdir\s*\("
                          r"|\[\s*[\"']rm[\"']")  # (TemporaryDirectory's own cleanup aside: kept by decision)
 SWEEP_ONLY = {"backend/tests/testscratch.py"}  # the kit's sweep: its finished run folders under /tmp/ts, nothing else
+#: the sweep's two removals, word for word: the run folder, and the same
+#: folder once more after a test left in it a folder it may not write to; a third, or one of anything else, fails
+SWEEP_REMOVAL = "shutil.rmtree(gone, ignore_errors=True)"
 #: files of an optional test kit carried byte for byte (pinned to its release), each allowed its removals for good by name
 #: (the owner's word, 2026-12-12, "Allow, by name"), one reason each; one more in one, or one in any other file, still
 #: fails. Every one lies under /tmp/ts (the test-scratch exception; the kit lists each with its reason)
@@ -110,7 +113,7 @@ def the_scan_finds_a_folder_removal():
 
 
 def only_the_kits_sweep_removes_folders_for_good():
-    """In the test harness: the kit's sweep is the one folder removed for good (this file's own examples aside)."""
+    """In the test harness: the kit's sweep is the one place that removes a folder for good (this file's own examples aside)."""
     files = [f for f in subprocess.run(["git", "ls-files", "backend/tests", "browser/tools", "frontend/tools"], cwd=ROOT,
                                        capture_output=True, text=True, check=True).stdout.splitlines()
              if f.endswith((".py", ".mjs", ".js")) and f != "backend/tests/test_scripts.py"]
@@ -127,7 +130,7 @@ def only_the_kits_sweep_removes_folders_for_good():
     more = {f: found.get(f, []) for f in carried if len(found.get(f, [])) != len(reasons[f])}
     assert not more, f"a kit file has more or fewer removals for good than KIT_REMOVALS names: {more}"
     sweep = found.get("backend/tests/testscratch.py", [])
-    assert len(sweep) == 1 and "gone" in sweep[0][1], f"the kit's one removal, in its sweep: {sweep}"
+    assert [line.split("  #")[0] for _, line in sweep] == [SWEEP_REMOVAL] * 2, f"the kit's two removals, in its sweep: {sweep}"
 
 
 def no_script_deletes():

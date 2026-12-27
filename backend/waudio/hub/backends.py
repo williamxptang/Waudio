@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 import numpy as np
 
 from .. import NAME, VERSION, platforms as osd
+from ..budget import NoRoom
 from ..engine.asr_text import KEYBOARD_LANGUAGES
 from ..engine import images
 from ..engine.ocr import page_text
@@ -112,6 +113,8 @@ def fingerprint_of(host, port, timeout=6.0):
     return hashlib.sha256(der).hexdigest()
 
 
+SLOW_LINK_S = 12.0  # each step of asking the model server how it is: over a slow link an answer can take 3 to 8 s
+#                   though the server is well
 CONNECT_S = 4.0  # with a second address: how long the first may take to connect before the next is tried
 LOOKUP_S = 2.0  # with a second address: how long a name may take to look up (a .local name away from home takes 5 s
 #                 to fail, and no connect timeout covers a lookup); on the home network it takes milliseconds
@@ -410,7 +413,7 @@ class ModelServer(Backend):
 
     def probe(self):
         try:
-            conn, r = self.http.open("GET", "/status", timeout=5, home_first=True)
+            conn, r = self.http.open("GET", "/status", timeout=SLOW_LINK_S, home_first=True)
             try:
                 st = json.loads(r.read(1 << 20)) if r.status == 200 else None
             finally:
@@ -715,6 +718,8 @@ class Mac(Backend):
         except Exception as e:
             if gone is not None and gone.is_set():
                 raise HubError("broken", "the caller left") from None
+            if isinstance(e, NoRoom):  # no failure of this backend; `from e` keeps the sentence for the owner
+                raise HubError("no_room", str(e)) from e
             if type(e).__name__ == "VoiceMissing":
                 raise HubError("user", f"no voice {str(e)!r} on this Mac") from None
             raise HubError("down", f"this Mac's {what} failed ({type(e).__name__}: {e})") from None

@@ -1,5 +1,5 @@
-// General pane: the app itself — start at login, load the model at start, appearance, restart — the
-// floating pill, the sounds played when recording starts and ends, and (last) developer mode.
+// General pane: the memory models may use, then the app itself — start at login, loading at start, appearance,
+// restart — the floating pill, the sounds played when recording starts and ends, and (last) developer mode.
 import { api } from "../api.js";
 import { segmented, select, slider, toggle } from "../components/controls.js";
 import { field, group, h, header, toast } from "../ui.js";
@@ -8,7 +8,7 @@ import { NAME } from "../name.js";
 export const id = "general";
 export const title = "General";
 export const iconName = "general";
-export const slice = (s) => [s.settings.ui, s.settings.audio, s.settings.pill, s.pill_placing, s.settings.engine.load_at_start, s.login, s.login_available, s.version, s.sounds];
+export const slice = (s) => [s.settings.ui, s.settings.audio, s.settings.pill, s.pill_placing, s.settings.memory, s.memory?.total, s.login, s.login_available, s.version, s.sounds];
 // Developer mode: config.toml [ui] developer.
 
 const VOLUMES = [["0.3", "Soft"], ["0.6", "Medium"], ["1", "Loud"]];
@@ -90,16 +90,33 @@ function pillGroup(state, save, refresh) {
         ...(placing ? [h("button", { class: "btn sm ghost", title: "Back to the top centre", onClick: () => saveAndShow("spot", SPOTS[0][1]) }, "Reset")] : [])))] : []));
 }
 
+const memoryNow = (m) => `In use: ${m.used ?? 0} GB${m.free == null ? "" : ` · Free on this Mac: ${m.free} GB`}`;
+// the numbers move all the time: rewritten where they stand at each poll, never a reason to draw the pane again
+export function live(state) {
+  const el = document.querySelector(".memory-now");
+  if (el) el.textContent = memoryNow(state.memory || {});
+}
+
+function memoryGroup(state, save) {
+  const m = state.memory || {}, pct = state.settings.memory?.limit_percent ?? 60;
+  return group("Memory",
+    field("Memory for models", ["The most all models may use together. Idle ones make room for the next.",
+        h("br"), h("span", { class: "memory-now" }, memoryNow(m))],
+      slider(pct, { min: 10, max: 75, step: 5 }, (v) => (m.total ? `${v} % · ${Math.round(m.total * v / 100)} GB` : `${v} %`),
+        (v) => save("memory", "limit_percent", v))));
+}
+
 export function render(state, { save, refresh }) {
   const a = state.settings.audio;
   const vol = VOLUMES.reduce((best, [v]) => (Math.abs(v - a.volume) < Math.abs(best - a.volume) ? v : best), VOLUMES[1][0]);
   return h("div", {},
     ...header("General", NAME, "Press your shortcut, speak, and the text appears where your cursor is — in any app, on this Mac only."),
+    memoryGroup(state, save),
     group("App",
       field("Start at login", state.login_available ? "Opens quietly in the menu bar." : `Only when started from ${NAME}.app.`,
         toggle(state.login, async (v) => { await api.setLogin(v); toast(v ? "Starts at login" : "Won't start at login"); }, { disabled: !state.login_available })),
-      field("Load the model at start", "Off: it loads the first time you dictate — about 2 seconds, while you're already speaking.",
-        toggle(!!state.settings.engine.load_at_start, (v) => save("engine", "load_at_start", v))),
+      field("Load dictation and voice at start", "Off: each loads at its first use, which then waits for it.",
+        toggle(state.settings.memory?.load_at_start !== false, (v) => save("memory", "load_at_start", v))),
       field("Appearance", null,
         segmented(state.settings.ui.theme, [["system", "System"], ["light", "Light"], ["dark", "Dark"]], (v) => save("ui", "theme", v))),
       field("Restart", `${NAME} ${state.version}`,

@@ -37,10 +37,12 @@ export function serviceStates(st) {
     } else if (b.health != null || b.served != null) {  // a missing health is "unknown": red, as a service that doesn't answer
       const health = typeof b.health === "string" ? b.health : "unknown";
       const key = b.key == null ? "" : b.key ? ", key set" : ", no key set";
+      // (what it serves: only when it said so; a service that doesn't answer serves nothing now)
+      const serving = b.served && b.served !== "unknown" && !health.startsWith("not answering") ? `, serving ${b.served}` : "";
       const asleep = wakes.has(name) && /^HTTP 503\b/.test(health);
       level = asleep ? "warn" : !health.startsWith("answers") ? "err" : b.key === false ? "warn" : "pass";
       short = asleep ? "asleep or loading" : health.replace(/, certificate pinned$/, "") + (b.key === false ? ", no key set" : "");
-      text = `${asleep ? "asleep or loading: " : ""}${health}, serving ${b.served ?? "unknown"}${key}, ${where}`;
+      text = `${asleep ? "asleep or loading: " : ""}${health}${serving}${key}, ${where}`;
     } else if (b.key != null) {
       level = b.key ? "pass" : "warn";
       short = b.key ? "set up" : "no key set";

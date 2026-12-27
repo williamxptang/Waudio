@@ -171,7 +171,7 @@ try {
     out.key = await js(`const i = ${panelOf('settings')}.querySelector('input[aria-label="Wbridge key"]'); return i.closest('.field').querySelector('.field-desc').textContent`);
     out.models = await c.until(() => js(`return document.querySelectorAll('[data-editor="models"] .wb-row').length || null`), 10000);
     await js(`location.hash = '#model/llm'`);
-    out.model = await c.until(() => js(`const g = document.querySelector('.pane .opt-group'); return g && document.querySelector('.pane h1').textContent.startsWith('Model') ? g.textContent : null`), 10000);
+    out.model = await c.until(() => js(`const g = [...document.querySelectorAll('.pane .opt-group')].find(g => g.querySelector('.opt-group-h').textContent.startsWith('This Mac') === false); return g && document.querySelector('.pane h1').textContent.startsWith('Model') ? g.textContent : null`), 10000);
   }
   if (what === 'llm-asleep') {  // a 503 is amber only from a service Wbridge marks as one that is asleep or loading
     const rows = () => js(`return Object.fromEntries([...document.querySelectorAll('[data-service]')].map(f => [f.dataset.service, [f.querySelector('.state-line').textContent, f.querySelector('.state-line').className.replace('state-line', '').trim()]]))`);

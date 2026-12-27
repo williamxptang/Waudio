@@ -9,12 +9,14 @@
   fixes, loudness and speed), so a dictation or a reading reads the same wherever it was made.
 - start(app): the Hub for the app's settings, with these put in place.
 """
-import io, logging, threading, time, wave
+import contextlib, io, logging, threading, time, wave
 
 import numpy as np
 
 from .. import platforms as osd
+from ..budget import estimate, room
 from ..engine import ocr, tts
+from ..mac_driver.driver import BUSY as DRIVER_BUSY
 from .callers import APP, CALL_CLASS
 from .errors import HubError
 from .server import Hub
@@ -44,18 +46,41 @@ class AppModels:
         self._close_after = False  # the owner asked to unload it while a page was being read
         self._flag_lock = threading.Lock()  # that ask and the read's end, one at a time
         self.ocr_used = 0.0
+        self.ocr_size = 0.0  # GiB, of the page reader loaded (budget.py)
         self.ocr_lock = threading.Lock()
+        self._using = {"asr": 0, "tts": 0}  # programs' calls under way on each model
+
+    @contextlib.contextmanager
+    def _use(self, model):
+        with self._flag_lock:
+            self._using[model] += 1
+        self._tell_menu()
+        try:
+            yield
+        finally:
+            with self._flag_lock:
+                self._using[model] -= 1
+            self._tell_menu()
+
+    def in_use(self, model):
+        """Whether a program's call is using this model ("asr", "tts", "ocr") now: the menu leaves it alone."""
+        return self.ocr_lock.locked() if model == "ocr" else self._using[model] > 0
 
     def transcribe(self, audio, language, context, prefix, strict, on_partial):
-        self.app.last_used = time.monotonic()  # in use: the app's idle unload waits (it counts from here)
-        r = self.app.engine.transcribe(audio, language=language, prefix=prefix, strict=strict, here=True,
-                                       context=context or None, on_partial=on_partial)
+        self.app.last_used = time.monotonic()  # used: the memory budget unloads the least recently used first
+        with self._use("asr"):
+            r = self.app.engine.transcribe(audio, language=language, prefix=prefix, strict=strict, here=True,
+                                           context=context or None, on_partial=on_partial)
         return {"text": r.text, "language": r.language, "raw": r.raw, "capped": r.capped, "looped": r.cut}
 
-    def speak(self, text, voice, persona, mood, on_chunk, gone, on_rate, sampling=None):
+    def speak(self, *args, **how):
+        with self._use("tts"):
+            self._speak(*args, **how)
+
+    def _speak(self, text, voice, persona, mood, on_chunk, gone, on_rate, sampling=None):
         """sampling: a program's own for this reading (over the owner's options for the model)."""
         eng = getattr(self.app.reader.engine, "local", self.app.reader.engine)  # the Mac's own, never the routed one
-        self.app.reader.last_used = time.monotonic()  # in use: the reader's idle unload waits
+        self.app.reader.last_used = time.monotonic()  # used (the memory budget)
         eng.load()
         on_rate(eng.sample_rate)
 
@@ -78,11 +103,16 @@ class AppModels:
                 self._close_after = False
             setup = (how["setup"], how["reader"])
             if self._ocr is None or self._ocr_setup != setup or not self._ocr.alive:
-                if self._ocr is not None:
+                swapped = self._ocr is not None
+                if swapped:
                     self._ocr.close()
-                self._ocr = RemoteOcr(how["setup"], self.app.cfg["ocr"].get("models_dir") or ocr.DEFAULT_DIR,
-                                      reader=how["reader"])
-                self._ocr_setup = setup
+                    self._ocr = None
+                size = _ocr_size(how)
+                with room(getattr(self.app, "budget", None), "ocr", lambda: size, swapped):
+                    self._ocr = RemoteOcr(how["setup"], self.app.cfg["ocr"].get("models_dir") or ocr.DEFAULT_DIR,
+                                          reader=how["reader"])
+                    self._ocr_setup, self.ocr_size = setup, size
+                self._tell_menu()
             return self._ocr.read(image, route=how["route"])
         finally:
             with self._flag_lock:  # the owner's unload asked during the read is seen here, in one step with the release
@@ -102,19 +132,32 @@ class AppModels:
     def ocr_loaded(self):
         return self._ocr is not None and self._ocr.alive
 
-    def unload_ocr(self, idle_s=None):
-        """This Mac's page reader (started by a hub call) goes: now (the owner's: a page being read finishes first,
-        and nobody waits for it), or only when unused for idle_s (skipped while a page is being read)."""
+    def unload_ocr(self):
+        """This Mac's page reader (started by a hub call) goes, on the owner's word: a page being read finishes first,
+        and nobody waits for it."""
         with self._flag_lock:
-            if not self.ocr_lock.acquire(blocking=False):  # a page is being read: done when it is (the owner's)
-                if idle_s is None:
-                    self._close_after = True
+            if not self.ocr_lock.acquire(blocking=False):  # a page is being read: done when it is
+                self._close_after = True
                 return
         try:
-            if self._ocr is not None and (idle_s is None or time.monotonic() - self.ocr_used > idle_s):
-                self._close_ocr()
+            self._close_ocr()
         finally:
             self.ocr_lock.release()
+
+    def release_ocr(self):
+        """Unload if idle, never waiting (the memory budget) -> whether it did."""
+        if not self.ocr_lock.acquire(blocking=False):
+            return False
+        try:
+            if not self.ocr_loaded:
+                return False
+            self._close_ocr()
+            return True
+        finally:
+            self.ocr_lock.release()
+
+    def _tell_menu(self):
+        getattr(self.app, "refresh", lambda: None)()  # the menu's Models say what is loaded
 
     def _close_ocr(self):
         self._close_after = False
@@ -122,6 +165,7 @@ class AppModels:
             self._ocr.close()
             self._ocr = None
             log.info("hub: page reader unloaded")
+            self._tell_menu()
 
     def close(self):
         """At quit: a page being read gets up to 10 s to finish, then the page reader goes either way."""
@@ -131,6 +175,13 @@ class AppModels:
         finally:
             if got:
                 self.ocr_lock.release()
+
+
+def _ocr_size(how):
+    """What a page reader takes (GiB): a level's measured figure; a chosen one's files beside Low's."""
+    if how["level"] in ocr.LEVELS:
+        return ocr.LEVELS[how["level"]]["memory_gb"]
+    return ocr.LEVELS["low"]["memory_gb"] + estimate(how["reader"])
 
 
 class _Heard:
@@ -353,12 +404,20 @@ def keep_name(hub, before):
         new.shown = new.http.who = old.shown
 
 
+def play(app, text, voice, persona):
+    """A program's text read aloud on this Mac: refused while mac-driver listens (in one step with its start)."""
+    with app.lock:
+        if app.driver.running:
+            raise HubError("busy", DRIVER_BUSY)
+        app.reader.read_parts([(text, voice, persona)])
+
+
 def start(app, before=None):
     """before: the hub this one takes over from. -> the app's Hub (None when [hub] is wrong: the app runs as before, and says why in the log)."""
     try:
         hub = Hub(app.cfg.get("hub"), osd.data_dir() / "hub", osd.log_dir() / "hub-calls.jsonl", adapter=AppModels(app),
                   secret=getattr(osd, "secret", None),
-                  play=lambda text, voice, persona: app.reader.read_parts([(text, voice, persona)]))
+                  play=lambda text, voice, persona: play(app, text, voice, persona))
     except SettingsError as e:
         log.error(f"hub: {e}; the hub is off until [hub] is fixed")
         app.hub_problem = f"The hub's settings have a mistake: {e}"

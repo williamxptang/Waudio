@@ -62,7 +62,10 @@
                                     program's ask (a session grant, a plugin's action); Deny by default, no answer is
                                     No; remember: a third button's label, answered "remember" (a platform's may take
                                     only the first three: Allow is then once); none: every ask is No
-    free_memory_gb() -> float|None  memory a model could load into (Run checks, the model switch)
+    end_ask(title)                  (optional) takes back the asks with this title: whoever asked has gone
+    free_memory_gb() -> float|None  memory a model could load into (budget.py; decimal GB)
+    total_memory_bytes() -> int|None  (optional) the computer's RAM
+    memory_pressure() -> int        (optional) 1 normal, 2 warning, 4 critical
     speak_audio(text) -> audio      the OS's own voice speaking text, 16 kHz float32 (the model test)
     chrome_bridge() -> (bool, bool) Chrome's read-aloud bridge registered; its helper there
     open_permission(name)           open the OS page where that permission is granted

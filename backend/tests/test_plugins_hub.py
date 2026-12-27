@@ -655,6 +655,7 @@ def the_apps_own_panel_asks_and_its_answer_is_read_right():
         ("allow", label, True),
         ("silent", None, None),
         ("never", None, "osascript"),
+        ("gone", None, False),  # whoever asked has gone (end_ask): the panel is taken back
     ]
     assert cases
     real = (mac.HOSTED, mac.say, mac.subprocess, mac.ASK_SHOWN_S, mac.ASK_GRACE_S)
@@ -675,7 +676,10 @@ def the_apps_own_panel_asks_and_its_answer_is_read_right():
                     if answer == "never":
                         return
                     mac._host_line("WAUDIO_ANSWER " + _json.dumps({"id": o["id"], "shown": True}) + "\n")
-                    if answer != "silent":
+                    if answer == "gone":
+                        mac.end_ask("Another title")
+                        mac.end_ask("Session grant")
+                    elif answer != "silent":
                         mac._host_line("WAUDIO_ANSWER " + _json.dumps({"id": o["id"], "button": answer}) + "\n")
                 threading.Thread(target=reply, daemon=True).start()
             mac.say = host
@@ -686,7 +690,7 @@ def the_apps_own_panel_asks_and_its_answer_is_read_right():
             assert got == (True if want == "osascript" else want) and (got is not None or want is None), (answer, got)
             assert bool(ran) == (want == "osascript"), (answer, ran)  # the plain dialog only when no panel showed
             # one ask; and when no panel showed, the host is told to drop one that comes late (its Allow answers nothing)
-            assert sent[1:] == ([f"WAUDIO_ASK_END {_json.loads(sent[0].split(' ', 1)[1])['id']}"] if answer == "never" else []), sent
+            assert sent[1:] == ([f"WAUDIO_ASK_END {_json.loads(sent[0].split(' ', 1)[1])['id']}"] if answer in ("never", "gone") else []), sent
             assert sent[0].startswith("WAUDIO_ASK ") and "\n" not in sent[0], sent
             o = _json.loads(sent[0].split(" ", 1)[1])
             assert (o["title"], o["text"], o["timeout"]) == ("Session grant", "A program asks.\n\nCode: maple-tiger-seven", 1)

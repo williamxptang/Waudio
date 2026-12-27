@@ -17,8 +17,11 @@ follow_keyboard = true                 # the keyboard in use (ABC, Pinyin …) s
 mix_languages = false                  # with follow_keyboard: true = detect after all, languages can mix
 script = "as_is"                       # Chinese characters: "as_is", "s2hk", "s2t", "s2tw", "t2s"
 hotwords = []                          # names and terms the model should spell your way
-load_at_start = false                  # true = load the model when Waudio starts; false = on first dictation
-unload_after_minutes = 0               # 0 = keep the model loaded all day
+
+[memory]
+limit_percent = 60                     # the most memory the models may use, as a share of this Mac's RAM (10 – 75); they are
+                                       # loaded only when the memory is also really free, and idle ones make room
+load_at_start = true                   # load dictation and the voice when Waudio starts, so the first use has no wait
 
 [dictation]
 typing = "instant"                     # "instant": every word typed as you speak, rewritten as it firms up;
@@ -100,12 +103,38 @@ keep_output_s = 120                    # after a reading the speaker stays on, s
                                        # reading starts at once with nothing cut (AirPlay/Bluetooth speakers lose the first seconds waking)
 stream_chunk_s = 0.96                  # Breeze reads in chunks this long (0.32 – 2, whole 0.08 s frames): smaller starts sooner,
                                        # but every join is a little rough; 0.64 – 1 sounds cleanest (Developer → TTS)
-unload_after_minutes = 10              # free the voice model's memory after this long unused; 0 = keep it
 
 [ocr]
 models_dir = "~/Documents/Speech/OCR"      # where Settings → Model → OCR finds page-reading models (the app doesn't read pages yet; the OCR harness does)
 level = "high"                         # Performance: "low" (PP-OCR, CPU), "standard" (GLM-OCR fast mode), "high" (GLM-OCR), "custom"
 reader = ""                            # level "custom": the page reader's folder ("" = PP-OCR alone)
+
+[llm]
+models_dir = "~/Documents/Speech/LLM"      # where Settings → Model → LLM → This Mac finds language models
+model = "~/Documents/Speech/LLM/Qwen4-35B-A3B/oQ6e-mtp"  # the one this Mac runs itself, for mac-driver
+fast_reading = true                    # reads new text much faster on an M5, with a little more rounding (it may cost some quality)
+unload_after_minutes = 30              # free its memory (about 49 GB for this one) after this long unused; 0 = keep it
+# Settings → Model → LLM → This Mac: advanced. The usual values for Qwen4.
+thinking = "low"                       # think before each answer: "off", "low", "high", "xhigh"; the higher, the slower
+temperature = 0.0                      # 0 to 2; 0 = always the likeliest word (top_p and top_k then do nothing)
+top_p = 1.0                            # 0.05 to 1
+top_k = 0                              # 0 (off), 10, 20, 40, 100
+answer_tokens = 300                    # longest answer: 100, 300, 1000, 2000, 4000
+context_tokens = 9000                  # how much of the talk it keeps in mind: 6000, 9000, 16000, 32000, 64000
+draft = "auto"                         # fast writing, how many words it guesses ahead: "off", "auto", "1" to "4"
+compress_bits = 8                      # compress the talk in memory: 0 (off), 8 or 4 bits
+cache_gb = 8                           # memory for text already read: 2, 4, 8, 16, 32
+fast_reading_from = 128                # new text shorter than this is read the usual way: 32, 64, 128, 256, 512, 1024
+
+[mac_driver]
+# Talk, and the language model above drives the pointer and the keyboard (Settings → mac-driver).
+on = false                             # the shortcut below does something
+keys = "alt+g"                         # starts and stops it
+show_only = true                       # only rings what it would use, and touches nothing
+pictures = true                        # looks at a picture of the front window too, when its list of controls says too little
+never_apps = []                        # bundle ids it never touches, besides the built-in ones, e.g. ["com.apple.mail"]
+never_sites = []                       # web sites it never touches, besides the built-in ones, e.g. ["example.com"]
+ask_words = []                         # a control with one of these words in its name always asks first, besides the built-in ones
 
 [hub]
 # One API on this Mac for dictation, read-aloud, reading pages and the LLM (plan 6): Waudio's own features, its

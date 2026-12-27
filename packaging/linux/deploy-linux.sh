@@ -60,7 +60,7 @@ remote_n() { ssh -n -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval
 # the server's own code only: what waudio.modelserver and its model worker import, nothing of this Mac's app or hub
 # (Wbridge and its key stay on the Mac: test_deploy_linux checks both sides)
 SERVER_CODE=""  # (those the commit has: an older release has no procname.py)
-for p in backend/waudio/__init__.py backend/waudio/priority.py backend/waudio/procname.py backend/waudio/modelserver backend/waudio/worker backend/waudio/engine; do
+for p in backend/waudio/__init__.py backend/waudio/budget.py backend/waudio/priority.py backend/waudio/procname.py backend/waudio/modelserver backend/waudio/worker backend/waudio/engine; do
   if git -C "$ROOT" cat-file -e "$COMMIT:$p" 2>/dev/null; then SERVER_CODE="$SERVER_CODE $p"; fi
 done
 archive() { git -C "$ROOT" archive --format=tar "$COMMIT" VERSION $SERVER_CODE packaging/linux; }

@@ -36,6 +36,18 @@ def follow_pointer_becomes_a_position():
         assert len(c["pill"]["spot"]) == 2  # the newer key, from config.example.toml
 
 
+def the_idle_timers_of_an_older_version_are_left_and_ignored():
+    """[engine] load_at_start = false and both unload timers: the file still loads, [memory] comes in with its own
+    usual values (load at start on: it starts fresh), and a choice can be saved there."""
+    path = Path(tempfile.mkdtemp()) / "config.toml"
+    path.write_text('[engine]\nload_at_start = false\nunload_after_minutes = 15\n[read]\nunload_after_minutes = 5\n')
+    c = config.load(path)
+    assert c["memory"] == {"limit_percent": 60, "load_at_start": True}, c.get("memory")
+    assert c["engine"]["unload_after_minutes"] == 15 and "load_at_start = false" in path.read_text()  # yours, unread
+    config.set_value("memory", "limit_percent", 45, path)
+    assert config.load(path)["memory"]["limit_percent"] == 45
+
+
 def the_old_pill_sizes_become_its_scale():
     """Small, Medium and Large (before 0.4.125) become the size slider's 80 %, 100 % and 125 %; anything
     else written by hand, 100 %. The old line goes."""
@@ -266,6 +278,7 @@ def waudio_config_edge_values():
 
 
 follow_pointer_becomes_a_position()
+the_idle_timers_of_an_older_version_are_left_and_ignored()
 only_true_means_on()
 the_old_pill_sizes_become_its_scale()
 a_list_over_several_lines_is_not_a_section()

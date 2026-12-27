@@ -55,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private var logHandle: FileHandle?
     private var toChild: FileHandle?
     private let ownerAsk = OwnerAsk()
+    private let driver = MacDriver()  // mac-driver's eyes (MacDriver.swift)
     private let hud = HUD()
     private var quitting = false
 
@@ -62,6 +63,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         super.init()
         hud.log = { [weak self] line in self?.logHandle?.write(Data((AppDelegate.redacted(line) + "\n").utf8)) }
         hud.send = { [weak self] line in try? self?.toChild?.write(contentsOf: Data((line + "\n").utf8)) }
+        driver.send = { [weak self] line in  // on the main thread, so no two lines to the backend mix
+            DispatchQueue.main.async { try? self?.toChild?.write(contentsOf: Data((line + "\n").utf8)) }
+        }
         ownerAsk.send = { [weak self] line in try? self?.toChild?.write(contentsOf: Data((line + "\n").utf8)) }
     }
 
@@ -335,6 +339,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
                     continue
                 }
                 if line.contains("WAUDIO_ASK") { continue }  // garbled: dropped, never logged
+                if line.hasPrefix("WAUDIO_DRIVER ") {  // mac-driver asks its eyes: may name what is on the screen, never logged
+                    self.driver.take(String(line.dropFirst("WAUDIO_DRIVER ".count)))
+                    continue
+                }
+                if line.contains("WAUDIO_DRIVER") { continue }  // garbled: dropped, never logged
                 if line.contains("WAUDIO_HUD=") {  // may carry dictated text: never logged
                     guard line.hasPrefix("WAUDIO_HUD=") else { continue }  // garbled: drop it
                     let parts = line.dropFirst("WAUDIO_HUD=".count).split(separator: "|", maxSplits: 1)
@@ -394,6 +403,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         p.terminationHandler = { [weak self] proc in
             DispatchQueue.main.async {
                 guard let self, !self.quitting else { return }
+                self.driver.end()  // it may have died in the middle of a session
                 if proc.terminationStatus == 75 {  // the backend asked to be restarted (menu → Restart)
                     do { try self.spawnBackend() } catch { self.presentFatal(error.localizedDescription) }
                     return
@@ -414,6 +424,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func applicationWillTerminate(_ note: Notification) {
         quitting = true
+        defer { driver.end() }  // (the backend's own goodbye comes too late to be read here)
         guard let p = backend, p.isRunning else { logHandle?.closeFile(); return }
         // 1. close the engine's stdin: its EOF runs its own quit (the menu's Quit: unmute, stop the keyboard, close
         //    the plugins and the hub), and the engine ends. 2. still there after 4 s: SIGTERM. 3. 5 s later: SIGKILL.
@@ -593,6 +604,34 @@ final class PillView: NSView {
     }
 }
 
+/// The pill's round stop button while mac-driver is on: a window of its own over the pill's right end, so that the
+/// button takes its click and the rest of the pill lets clicks through as ever. Never takes focus.
+final class StopButton: NSView {
+    var onClick: (() -> Void)?
+    var color = NSColor.systemTeal { didSet { needsDisplay = true } }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.button)
+        setAccessibilityLabel("Stop mac-driver")
+    }
+    required init?(coder: NSCoder) { fatalError("not from a nib") }
+
+    override func draw(_ dirtyRect: NSRect) {
+        color.setFill()
+        NSBezierPath(ovalIn: bounds).fill()
+        NSColor.white.setFill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: bounds.width * 0.33, dy: bounds.height * 0.33), xRadius: 1.5, yRadius: 1.5).fill()
+    }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { onClick?() }
+    }
+    override func accessibilityPerformPress() -> Bool { onClick?(); return true }
+}
+
 /// The floating pill: what you are dictating, the sentence being read aloud, or a message (a notice). While
 /// listening a waveform (WaveView: one bar per `WAUDIO_LEVEL` line, a number only, never logged;
 /// Reduce Motion: the dot, brightening with the level) and a key-hint row (the microphone from
@@ -605,7 +644,8 @@ final class PillView: NSView {
 /// or at a fixed spot you dragged it to — uses the settings window's colours (the design tokens, light
 /// or dark), never takes focus and lets clicks through (except in placing mode). Messages (didn't
 /// catch anything, not pasted…) show as a notice and are read out by VoiceOver; the menu-bar menu has
-/// them too.
+/// them too. While mac-driver is on (`driving`) the pill stays up: its state word and the words or the answer, a
+/// colour of its own, how to end it, and a stop button; anything that covered it gives way to it again.
 final class HUD {
     private let panel: NSPanel
     private let box = PillView()
@@ -637,6 +677,11 @@ final class HUD {
     private var words = ("", "")         // what the pill shows, to redraw after a style change
     private var watchdog: Timer?         // hides a pill no longer updated (a lost "hide")
     private var appearanceWatch: NSKeyValueObservation?
+    private var driving: String?         // mac-driver's newest line while it is on ("word \u{1} words")
+    private var driverKey = ""           // its shortcut, for the hint row
+    private var driverLost: Timer?       // ends a pill mac-driver no longer keeps up (it sends its line every 5 s)
+    private let stopPanel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+    private let stopButton = StopButton(frame: .zero)
     private var follow: Timer?           // moves the pill with the pointer while it is shown
     private var followedAt = NSPoint(x: -1, y: -1)
     private static var manualAX = Set<pid_t>()  // apps already asked for their AX tree (axQueue only)
@@ -646,12 +691,14 @@ final class HUD {
     private var placeTimer: Timer?       // ends a placing mode nobody ended
     private var dragFrom = NSPoint.zero
 
-    private struct Palette { let bg, line, fg, faded, listening, working, reading: UInt32 }
+    private struct Palette { let bg, line, fg, faded, listening, working, reading, driving: UInt32 }
     // frontend/css/tokens.css: --bg-elev / --line / --fg / --fg-dim / --err / --warn / --accent
     private static let light = Palette(bg: 0xFBF9F2, line: 0xD9D3C0, fg: 0x18171A, faded: 0x8A857A,
-                                       listening: 0xA33449, working: 0x9C6510, reading: 0x3A5C7A)
+                                       listening: 0xA33449, working: 0x9C6510, reading: 0x3A5C7A,
+                                       driving: 0x2F7D6B)
     private static let dark = Palette(bg: 0x1B1916, line: 0x3A352B, fg: 0xF2EFE6, faded: 0x8E887A,
-                                      listening: 0xE0728A, working: 0xD9A24E, reading: 0x7FB0D6)
+                                      listening: 0xE0728A, working: 0xD9A24E, reading: 0x7FB0D6,
+                                      driving: 0x5FC2AA)
     /// Every measure of the pill, from its one size setting (Settings → Pill → Size, 0.8 – 1.8), so a
     /// bigger pill is the same pill, larger: the words, the hints (~0.8 of them), the waveform (~1.75 of
     /// them), its bars, the one-line height, the longest line, the margins and the gaps between rows.
@@ -712,6 +759,13 @@ final class HUD {
             outer.centerYAnchor.constraint(equalTo: box.centerYAnchor),
         ])
         panel.contentView = box
+        stopPanel.isOpaque = false
+        stopPanel.backgroundColor = .clear
+        stopPanel.level = .statusBar
+        stopPanel.collectionBehavior = panel.collectionBehavior
+        stopPanel.hidesOnDeactivate = false
+        stopPanel.contentView = stopButton
+        stopButton.onClick = { [weak self] in self?.send?("WAUDIO_DO driver_stop") }
         box.onPress = { [weak self] in self.map { $0.dragFrom = $0.panel.frame.origin } }
         box.onDrag = { [weak self] d in self?.dragBy(d) }
         box.onDrop = { [weak self] in self?.dropped() }
@@ -737,6 +791,7 @@ final class HUD {
         if let v = d["waveform"] as? Bool { config.waveform = v }
         if let v = d["hints"] as? Bool { config.hints = v }
         if let v = d["stop_key"] as? String { config.stopKey = v }
+        if let v = d["driver_key"] as? String { driverKey = v }
         let was = config.position
         if let v = d["position"] as? String, ["text", "pointer", "fixed"].contains(v) { config.position = v }
         if let v = d["spot"] as? [Double], v.count == 2,
@@ -749,8 +804,9 @@ final class HUD {
         }
         applyStyle()
         if state != "hide" { decorate(); resize() }
-        if config.followPointer && state != "hide" && !dragging { startFollowing() } else { stopFollowing() }
-        if !config.enabled {
+        if config.followPointer && !["hide", "driving"].contains(state) && !dragging { startFollowing() } else { stopFollowing() }
+        if !config.enabled && driving != nil { placeMode(false) }  // that mac-driver is on is always shown
+        if !config.enabled && driving == nil {
             placeMode(false)
             generation += 1
             hideTimer?.invalidate()
@@ -782,17 +838,19 @@ final class HUD {
         dotWidth.constant = d
         dotHeight.constant = d
         dot.layer?.cornerRadius = d / 2
-        dot.layer?.backgroundColor = HUD.rgb(state == "reading" ? p.reading
+        dot.layer?.backgroundColor = HUD.rgb(state == "driving" ? p.driving : state == "reading" ? p.reading
                                              : state == "listening" || state == "live" ? p.listening : p.working).cgColor
+        stopButton.color = HUD.rgb(p.driving)
         textMax.constant = s.width
         wrapWords(state == "notice")  // a notice wraps at the new width
+        if state == "driving" { wrapDriving() }
         hintRow.preferredMaxLayoutWidth = noteWraps ? s.width : 0
         wave.barWidth = s.bar
         wave.gap = s.gap
         waveHeight.constant = s.wave
-        wave.color = HUD.rgb(p.listening, a.wave).cgColor
+        wave.color = HUD.rgb(state == "driving" ? p.driving : p.listening, a.wave).cgColor
         padLeft.constant = s.pad
-        padRight.constant = -s.pad
+        padRight.constant = -rightPad
         outer.spacing = s.spacing
         row.spacing = (s.font * 0.5).rounded()
         hintRow.font = .systemFont(ofSize: s.hint)
@@ -811,9 +869,16 @@ final class HUD {
     /// lines of work going on behind it — HUD.defers: live, transcribing, loading, done — wait until it has been
     /// shown its time; a new dictation takes its place and carries it on in the hint row) | ended (the work
     /// behind the pill is over: a notice up stays its time and then fades, nothing comes back; else it hides) | hide.
+    /// driving (detail = mac-driver's state word \u{1} the words or the answer): stays until ended; meanwhile only a
+    /// notice or a Settings preview covers it, and then it comes back.
     /// Everything else (ready, starting, nothing, stopped, error) hides the pill.
     func show(_ newState: String, _ detail: String) {
         if HUD.readsOut(newState) { HUD.announce(detail) }
+        if newState == "driving" { return drive(detail) }
+        if driving != nil {
+            if newState == "ended" { return stopDriving() }
+            guard ["notice", "sizing", "sizing_done", "preview"].contains(newState) else { return }
+        }
         guard config.enabled, !dragging else { return }  // placing mode keeps its own words
         if newState == "ended" {  // the work behind the pill is over: a notice stays its time, then fades; else it goes
             if state == "notice" { waiting = nil } else { hideTimer?.invalidate(); watchdog?.invalidate(); state = "hide"; fade() }
@@ -847,6 +912,7 @@ final class HUD {
             state = "hide"  // at once, not when the fade ends: a notice right after has no work to give way to
             return fade()
         }
+        stopPanel.orderOut(nil)
         let wasShown = state != "hide", wasNotice = state == "notice"
         let carried = wasNotice && newState == "listening" ? words.0 : ""  // a notice a new dictation replaced
         generation += 1  // cancels a fade that is still running
@@ -895,7 +961,7 @@ final class HUD {
                 guard let self else { return }
                 let next = self.waiting
                 self.waiting = nil
-                guard let next, next.0 != "done" else {  // done: the words are typed already
+                guard self.driving == nil, let next, next.0 != "done" else {  // done: the words are typed already
                     self.state = "hide"  // at once: a line during the fade is shown, not kept waiting
                     return self.fade()
                 }
@@ -942,10 +1008,84 @@ final class HUD {
         }
     }
 
+    // MARK: mac-driver
+
+    private func drive(_ detail: String) {
+        if let said = HUD.driverSays(after: driving, now: detail) { HUD.announce(said) }
+        driving = detail
+        driverLost?.invalidate()
+        driverLost = Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { [weak self] _ in self?.stopDriving() }
+        if state == "notice" { waiting = nil }  // nothing from before comes back over it
+        if !dragging && state != "notice" && state != "sizing" { showDriving() }  // else: after what covers it
+    }
+
+    /// What VoiceOver reads for a line of mac-driver's: that it started, and its questions; not every word.
+    static func driverSays(after before: String?, now: String) -> String? {
+        if before == nil { return "mac-driver is listening" }
+        let parts = now.components(separatedBy: "\u{1}")
+        return now != before && parts.count > 1 && parts[0] == "Asking" ? parts[1] : nil
+    }
+
+    private func showDriving() {
+        guard let line = driving else { return }
+        let parts = line.components(separatedBy: "\u{1}"), said = parts.count > 1 ? parts[1] : ""
+        hideTimer?.invalidate()
+        watchdog?.invalidate()
+        generation += 1
+        if state != "driving" {
+            state = "driving"
+            noteText = ""
+            noteTimer?.invalidate()
+            wrapNote(false)
+            wave.reset()
+            dot.layer?.removeAllAnimations()
+            stopFollowing()
+            applyStyle()
+        }
+        wrapDriving()
+        setWords(said.isEmpty ? parts[0] : "\(parts[0])  ·  \(said)", "")
+        decorate()
+        panel.alphaValue = 1
+        resize()
+        panel.orderFrontRegardless()
+        placeStop()
+    }
+
+    /// A question, an answer or a problem: two lines, keeping their start. Your words: one line, the state word and the
+    /// newest of them.
+    private func wrapDriving() {
+        let word = driving?.components(separatedBy: "\u{1}")[0] ?? ""
+        let message = ["Asking", "Answer", "Problem"].contains(word)
+        wrapWords(message)
+        if !message { text.lineBreakMode = .byTruncatingMiddle }
+    }
+
+    private func stopDriving() {
+        guard driving != nil else { return }
+        driving = nil
+        driverLost?.invalidate()
+        stopPanel.orderOut(nil)
+        HUD.announce("mac-driver stopped")
+        if state == "driving" { state = "hide"; fade() }  // a notice up stays its time, then fades
+    }
+
+    private var buttonSize: CGFloat { (HUD.metrics(config.scale).font * 1.4).rounded() }
+    private var rightPad: CGFloat { HUD.metrics(config.scale).pad + (state == "driving" ? buttonSize + 8 : 0) }
+
+    /// The stop button over the pill's right end.
+    private func placeStop() {
+        guard state == "driving" else { return stopPanel.orderOut(nil) }
+        let f = panel.frame, d = buttonSize
+        stopPanel.setFrame(NSRect(x: f.maxX - HUD.metrics(config.scale).pad - d, y: f.midY - d / 2, width: d, height: d), display: true)
+        stopButton.needsDisplay = true
+        stopPanel.alphaValue = panel.alphaValue
+        stopPanel.orderFrontRegardless()
+    }
+
     // MARK: waveform and key hints
 
     private var reduceMotion: Bool { NSWorkspace.shared.accessibilityDisplayShouldReduceMotion }
-    private var dictating: Bool { ["listening", "live", "preview", "sizing"].contains(state) }
+    private var dictating: Bool { ["listening", "live", "preview", "sizing", "driving"].contains(state) }  // the voice shows
     /// Reduce Motion: no moving bars; the dot stays and its brightness follows the level instead.
     private var dotFollowsLevel: Bool { dictating && config.waveform && reduceMotion }
     private var dotPulses: Bool { !dotFollowsLevel && wave.isHidden }
@@ -958,9 +1098,17 @@ final class HUD {
         row.isHidden = dot.isHidden && text.isHidden  // nothing said yet: only the waveform (and the hints)
         dot.alphaValue = 1
         if dotFollowsLevel { dot.layer?.removeAnimation(forKey: "pulse") }
-        hintRow.isHidden = !HUD.hintShown(dictating: dictating, hints: config.hints, note: noteText)
-        hintRow.stringValue = hintRow.isHidden ? "" : HUD.hintLine(mic: mic, stopKey: config.stopKey, note: noteText)
+        let drives = state == "driving"
+        hintRow.isHidden = !HUD.hintShown(dictating: dictating, hints: config.hints || drives, note: noteText)
+        hintRow.stringValue = hintRow.isHidden ? "" : drives && noteText.isEmpty ? HUD.driverHint(driverKey)
+            : HUD.hintLine(mic: mic, stopKey: config.stopKey, note: noteText)
+        padRight.constant = -rightPad
+        let p = palette
+        wave.color = HUD.rgb(drives ? p.driving : p.listening, HUD.alphas(config.opacity).wave).cgColor
     }
+
+    /// The hint row while mac-driver is on.
+    static func driverHint(_ key: String) -> String { key.isEmpty ? "Esc Esc ends it" : "\(key) or Esc Esc ends it" }
 
     /// The pill's height: one line (no waveform, no hints) is the size's own height; more rows grow to fit.
     static func pillHeight(line: CGFloat, fitting: CGFloat, pad: CGFloat, oneLine: Bool) -> CGFloat {
@@ -992,7 +1140,7 @@ final class HUD {
 
     /// The microphone's loudness now (WAUDIO_LEVEL, 0..1): one more bar.
     func level(_ v: CGFloat) {
-        guard state == "listening" || state == "live", !dragging else { return }
+        guard ["listening", "live", "driving"].contains(state), !dragging else { return }
         if !wave.isHidden { wave.push(v) }
         else if dotFollowsLevel { dot.alphaValue = 0.35 + 0.65 * min(1, max(0, v.isFinite ? v : 0)) }
     }
@@ -1043,7 +1191,7 @@ final class HUD {
 
     /// The states the pill shows (any other hides it).
     static func shows(_ state: String) -> Bool {
-        ["listening", "live", "transcribing", "loading", "done", "preview", "sizing", "reading", "notice"].contains(state)
+        ["listening", "live", "transcribing", "loading", "done", "preview", "sizing", "reading", "notice", "driving"].contains(state)
     }
 
     /// VoiceOver reads a notice out.
@@ -1123,14 +1271,16 @@ final class HUD {
                                            hints: hintRow.isHidden ? 0 : hintRow.fittingSize.width)
         }
         box.layoutSubtreeIfNeeded()
-        let w = max(s.height, outer.fittingSize.width + 2 * s.pad)
+        let w = max(s.height, outer.fittingSize.width + s.pad + rightPad)
         let h = HUD.pillHeight(line: s.height, fitting: outer.fittingSize.height, pad: s.vpad, oneLine: wave.isHidden && hintRow.isHidden && state != "notice")
         place(NSSize(width: w, height: h))
+        if state == "driving" && panel.isVisible { placeStop() }
     }
 
     private func place(_ size: NSSize) {
         let mouse = NSEvent.mouseLocation
-        if dragging || config.position == "fixed" { return placeAtSpot(size, mouse) }
+        if dragging || config.position == "fixed" { return placeAtSpot(config.spot, size, mouse) }
+        if state == "driving" { return placeAtSpot(CGPoint(x: 0.5, y: 0), size, mouse) }  // still, so its button can be hit
         if config.followPointer { return placeAtPointer(size, mouse) }
         let target = anchor ?? {
             let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
@@ -1148,14 +1298,14 @@ final class HUD {
 
     /// At its fixed spot, on the screen your active window is on (else the pointer's; while being
     /// dragged: the screen the pill is on).
-    private func placeAtSpot(_ size: NSSize, _ mouse: NSPoint) {
+    private func placeAtSpot(_ spot: CGPoint, _ size: NSSize, _ mouse: NSPoint) {
         let f = panel.frame, middle = NSPoint(x: f.midX, y: f.midY)
         let screens = NSScreen.screens
         let screen = dragging && panel.isVisible ? screens.first { $0.frame.contains(middle) } ?? NSScreen.main
             : HUD.activeWindow().flatMap { w in HUD.screenIndex(w, screens.map(\.frame)).map { screens[$0] } }
               ?? screens.first { $0.frame.insetBy(dx: -1, dy: -1).contains(mouse) } ?? NSScreen.main
         let area = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        panel.setFrame(HUD.spotFrame(config.spot, size, in: area), display: true)
+        panel.setFrame(HUD.spotFrame(spot, size, in: area), display: true)
     }
 
     /// A spot -> the pill's frame. The spot is a share of the room the pill has to move in, inside
@@ -1219,6 +1369,7 @@ final class HUD {
         placeTimer?.invalidate()
         if on {
             guard config.enabled else { return }
+            stopPanel.orderOut(nil)
             dragging = true
             panel.ignoresMouseEvents = false
             hideTimer?.invalidate()
@@ -1380,6 +1531,7 @@ final class HUD {
     }
 
     private func fade() {
+        if driving != nil && !dragging { return showDriving() }  // what covered mac-driver's pill goes: it comes back
         let gen = generation
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.25

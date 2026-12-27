@@ -91,6 +91,10 @@ class History:
         except (OSError, ValueError):
             return None
 
+    def has_recording(self, entry_id):
+        """Whether its recording is on disk."""
+        return bool(ID.fullmatch(str(entry_id))) and self._wav(entry_id).is_file()
+
     def recording(self, entry_id):
         """The kept recording as float32 at 16 kHz (what the model takes), or None."""
         try:

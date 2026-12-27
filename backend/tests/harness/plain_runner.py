@@ -11,9 +11,9 @@ A project's run.py configures this module once, then stands for it (imported) or
     sys.modules[__name__] = plain_runner  # its checks' patches reach the real module
 
   run.py              the fast set: every change
-  run.py --all        fast + slow: once before merging to main
+  run.py --all        fast + slow: the full set
   run.py test_read    only these files (with --all, also their slow runs)
-  run.py --changed    only the files this branch's change reaches (--base=REF, main by default); the fast set when it
+  run.py --changed    only the files this branch's change reaches (--base=REF, else integration, else main); the fast set when it
                       can't tell
   run.py --serial     one file at a time (debugging)
 
@@ -880,7 +880,7 @@ def main(argv=None):
         if impact.missing_always():
             raise SystemExit(f"--changed: an always-run check is gone: {', '.join(impact.missing_always())} "
                              "(harness_settings.ALWAYS)")
-        base = next((a.split("=", 1)[1] for a in argv if a.startswith("--base=")), "main")
+        base = next((a.split("=", 1)[1] for a in argv if a.startswith("--base=")), None) or impact.default_base()
         modules = impact._source_files()
         graph = impact.import_graph(modules)  # read once: each changed file is asked about on its own
         try:
@@ -913,7 +913,7 @@ def main(argv=None):
     if seen:  # it passed on exactly this state: said before any slot is taken or a file started
         print(seen, file=sys.stderr)
         return 75  # never 0: a loop looking for a flaky test must not read "not run" as "passed"
-    nested = bool(os.environ.get("TEST_SCRATCH_RUN"))  # (a check's run: its own slot file and scratch folder only)
+    nested = a_checks_run()  # (its own slot file and scratch folder only: one left set in a shell never moves a real run's)
     slot = _env("TEST_GATE") if nested else None
     walk = _env("SCRATCH_WALK") if nested else None
     budget = float(_env("WRITE_BUDGET_GB")) if nested and _env("WRITE_BUDGET_GB") else WRITE_BUDGET_GB
@@ -1009,7 +1009,9 @@ def _main(every, strict, names, tests, walk, budget, width):
     over = testscratch.over_budget(total, budget) if full else None  # (measured on a full run: a pick has none)
     if over:
         print(f"OVER BUDGET: {over}")
-    failed = fails(results, strict) or leaked or bool(over)
+    if not results:  # an empty or wrong folder of tests: nothing was checked, so nothing passed
+        print(f"no test file ran: none in {tests}")
+    failed = fails(results, strict) or leaked or bool(over) or not results
     if failed:
         testscratch.mark_failed(folder)  # kept for a look
     clean = all(r[2] in ("ok", "other system") for r in results) and any(r[2] == "ok" for r in results) \

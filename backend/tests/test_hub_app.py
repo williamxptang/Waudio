@@ -4,11 +4,11 @@ stand-in for its model: routed to the model server, a dictation still gets the M
 trim) and is logged as the caller "waudio"; with the model server down it falls back to this Mac's model, and the model server is skipped
 while it cools down; the hub's own "mac" backend always runs on this Mac's model (never back through the route, no
 loop); a reading routed to the model server comes back as the Mac's sound (levelled, streamed in pieces), and one routed to this
-Mac's model runs it as before; the hub's use of this Mac's models keeps the app's idle unload away; Waudio's own dictation falls back when this
+Mac's model runs it as before; the hub's use of this Mac's models counts as their last use; Waudio's own dictation falls back when this
 Mac's model fails, a missing voice stays the reader's to say; with routes just this Mac, nothing is routed;
 Waudio's own reading or dictation broken after its first sound or words never starts again on another backend; a
-reader routed to the model server frees only what this Mac holds; this Mac's page reader started by a hub call is freed when
-idle, and its unload never waits for a page being read, while quitting lets one finish; the voice model is reported by what this Mac holds; the reader's idle unload waits for a use since it was queued; with the hub switched off nothing leaves this Mac; a
+reader routed to the model server frees only what this Mac holds; this Mac's page reader started by a hub call goes when asked to make room,
+and its unload never waits for a page being read, while quitting lets one finish; the voice model is reported by what this Mac holds; no room on this Mac keeps the memory budget's sentence; with the hub switched off nothing leaves this Mac; a
 cancelled dictation on the model server is cut at once (Cancelled, the model server not blamed); the model server's sound after the Mac's voice model
 failed comes at the rate the reader was told.
 
@@ -24,6 +24,7 @@ from modelserver_kit import HERE, SCRATCH, free_port, timed, wait_for
 from hub_kit import STANDIN_VOICE, MacStandin, Odd, ask, hub, log_lines, server, stop_all
 from waudio.engine.engine import Engine
 from waudio.hub.app import AppModels, RoutedRunner, RoutedTts
+from waudio.hub.backends import Mac
 from waudio.hub.errors import HubError
 
 
@@ -148,6 +149,17 @@ def own_dictation_falls_back_when_this_macs_model_fails():
     assert wait_for(lambda: log_lines(h), within=2) and log_lines(h)[-1]["tried"] == ["mac", "server"]
 
 
+def no_room_on_this_mac_keeps_the_memory_budgets_sentence():
+    from waudio.budget import NoRoom, refusal
+    full = NoRoom("the voice", "it needs about 6 GB", "Quit other apps.", "free")
+    for error, want in ((full, str(full)), (RuntimeError("broke"), None)):
+        try:
+            Mac(MacStandin())._typed(lambda: (_ for _ in ()).throw(error), "read-aloud")
+            raise AssertionError("no error")
+        except HubError as e:
+            assert refusal(e) == want, (error, refusal(e))
+
+
 def a_missing_voice_on_this_mac_stays_the_readers_to_say():
     from waudio.engine import tts
     h = hub({"tts": ["mac", "server"], "server_url": "http://127.0.0.1:9"}, mac=MacStandin())
@@ -244,41 +256,15 @@ def a_reader_routed_to_server_frees_only_what_this_mac_holds():
     from waudio.reader import Reader
     h = hub({"tts": ["server"], "server_url": "http://127.0.0.1:9"}, mac=MacStandin())
     changes = []
-    r = Reader({"model": "m", "unload_after_minutes": 1}, engine=RoutedTts(h, Local(False), {"model": "m"}),
+    r = Reader({"model": "m"}, engine=RoutedTts(h, Local(False), {"model": "m"}),
                on_change=lambda: changes.append(1))
     try:
-        r.last_used = 0.0  # idle for long
-        r.unload_if_idle()  # nothing held on this Mac: nothing to free, nothing said
         r.unload()  # the owner's: done, once
         assert wait_for(lambda: changes, within=2)
         time.sleep(0.3)
         assert len(changes) == 1 and not r.resident, changes
     finally:
         r.close()
-
-
-def the_readers_idle_unload_waits_for_a_use_since():
-    from waudio.reader import Reader
-    cases = [  # (used how long ago, s; unloaded?)
-        (0, False),  # a hub reading began after the idle check queued its unload: kept
-        (120, True),
-    ]
-    assert cases
-    for ago, unloaded in cases:
-        local = Local(True)
-        unloads = []
-        local.unload = lambda: unloads.append(1)
-        r = Reader({"model": "m", "unload_after_minutes": 1}, engine=local)
-        try:
-            r.last_used = time.monotonic() - ago
-            r.jobs.put(("unload", "idle"))  # the idle check's job, queued a moment before
-            try:
-                r.test_sentence("x", timeout=5)  # waits for the reader's thread: the idle job has run by then
-            except AttributeError:  # (this stand-in can't speak)
-                pass
-            assert len(unloads) == int(unloaded), (ago, unloads)
-        finally:
-            r.close()
 
 
 class PageReader:
@@ -309,19 +295,13 @@ def page_models():
     return models
 
 
-def this_macs_page_reader_from_a_hub_call_is_freed_when_idle():
+def this_macs_page_reader_from_a_hub_call_goes_when_asked_to_make_room():
     from waudio.worker import remote
     usual = remote.RemoteOcr
     try:
-        cases = [  # (unused for at least, s; freed?)
-            (3600, False),  # used a moment ago
-            (0, True),
-        ]
-        assert cases
-        for idle_s, freed in cases:
-            models = page_models()
-            models.unload_ocr(idle_s)
-            assert models.ocr_loaded is not freed and len(PageReader.closed) == int(freed), (idle_s, PageReader.closed)
+        models = page_models()
+        assert models.ocr_loaded and models.release_ocr() is True and not models.ocr_loaded and len(PageReader.closed) == 1
+        assert models.release_ocr() is False
     finally:
         remote.RemoteOcr = usual
 
@@ -330,24 +310,24 @@ def unloading_the_page_reader_never_waits_for_a_page_being_read():
     from waudio.worker import remote
     usual = remote.RemoteOcr
     try:
-        cases = [  # (the owner's unload (None) or the idle one (s); freed once the page is read?)
-            (None, True),
-            (0, False),  # idle: skipped while in use
+        cases = [  # (the owner's unload, else the memory budget's; freed once the page is read?)
+            (True, True),
+            (False, False),  # the budget's: skipped while in use
         ]
         assert cases
-        for idle_s, freed in cases:
+        for owners, freed in cases:
             models = page_models()
             PageReader.go.clear()  # the next page takes its time
             reading = threading.Thread(target=models.ocr, args=(np.zeros((8, 8, 3), np.uint8),), daemon=True)
             reading.start()
             time.sleep(0.1)
             t = time.monotonic()
-            models.unload_ocr(idle_s)
+            models.unload_ocr() if owners else models.release_ocr()
             assert time.monotonic() - t < 0.5, "the unload waited for the page"
             assert PageReader.closed == [], "never closed under a page being read"
             PageReader.go.set()
             reading.join(5)
-            assert len(PageReader.closed) == int(freed), (idle_s, PageReader.closed)
+            assert len(PageReader.closed) == int(freed), (owners, PageReader.closed)
     finally:
         remote.RemoteOcr = usual
 
@@ -527,11 +507,11 @@ try:
     timed(own_reading_on_the_server_gets_the_options_for_its_voice_model)
     timed(own_dictation_broken_after_its_first_words_never_starts_again_elsewhere)
     timed(a_reader_routed_to_server_frees_only_what_this_mac_holds)
-    timed(this_macs_page_reader_from_a_hub_call_is_freed_when_idle)
+    timed(this_macs_page_reader_from_a_hub_call_goes_when_asked_to_make_room)
+    timed(no_room_on_this_mac_keeps_the_memory_budgets_sentence)
     timed(unloading_the_page_reader_never_waits_for_a_page_being_read)
     timed(quitting_lets_a_page_being_read_finish)
     timed(a_reader_routed_to_server_is_reported_by_what_this_mac_holds)
-    timed(the_readers_idle_unload_waits_for_a_use_since)
 finally:
     stop_all()
 print("hub app checks: ok")

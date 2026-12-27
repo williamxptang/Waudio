@@ -1,5 +1,10 @@
 name: tests
-on: [push, pull_request]
+# Each version is tested once: on a try-<version> branch, before main moves to that same commit and its tag is made
+# (its pass stays with that commit, so main must be fast-forwarded to it; main and tags start no run of their own).
+on:
+  push:
+    branches: ["try-*"]
+  pull_request:
 permissions:
   contents: read
 jobs:

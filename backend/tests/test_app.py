@@ -380,5 +380,133 @@ try:
         q.server.stop()
 finally:
     os._exit = real_exit
+# no room for the dictation model: the owner is told why, and what was said is kept to transcribe again
+from waudio import budget
+from waudio.engine import Engine, models
+models.load = lambda backend, path: type("Runner", (), {"close": lambda s: None,
+    "transcribe": lambda s, *x, **k: ("English", "hello there", "hello there")})()
+model = Path(tempfile.mkdtemp())
+(model / "model.safetensors").write_bytes(b"\0" * 100_000)
+free = [0.0]
+a.engine = Engine({**a.cfg["engine"], "model": str(model), "backend": "x"}, {})
+a.budget._total, a.budget._free_gb, a.budget.pressure = lambda: 128 * budget.GIB, lambda: free[0], lambda: 1
+a.engine.budget = a.budget
+sounds, said = [], []
+a._sound = sounds.append
+usual_notify = a.notify
+a.notify = lambda text, *x, **k: (said.append(text), usual_notify(text, *x, **k))
+UNSAVED, SAVED = " Not saved — the recording stays until a restart.", " The recording is in History."
+for mode in ("end", "instant"):
+    a.cfg["dictation"]["typing"] = mode
+    a.history.clear(); a.notice = ("", 0.0); calls.clear()
+    a.toggle(); run(a.toggle)
+    told = a.notice[0]
+    assert told.startswith("Not enough memory for the dictation model: it needs about") and told.endswith(UNSAVED), (mode, told)
+    assert a.error.startswith("Not enough memory") and not [c for c in calls if c[0] == "paste"], (mode, a.error, calls)
+    entry = a.history[-1]
+    assert entry["audio"] is not None and len(entry["audio"]) > 16000 and A.FAILED_TEXT in entry["text"], (mode, entry)
+    free[0] = 64.0
+    calls.clear(); run(lambda: a.again(entry))
+    assert ("copy", "hello there") in calls, (mode, calls, a.notice)
+    a.engine.unload(); free[0] = 0.0
+
+
+def until_failed(n):
+    """Until the live pass that failed to load has said so (while still recording)."""
+    wait_until(lambda: len(said) >= n and not a.running and not a.loading, what="the live load's failure")
+
+
+def both_stops(keep):
+    """-> the message at the stop of a live dictation whose model had no room while it recorded."""
+    a.history.clear(); said.clear(); a.notice = ("", 0.0); calls.clear()
+    a.cfg["history"]["keep_audio"] = keep
+    a.toggle(); until_failed(1)
+    assert "History" not in said[0] and "Not saved" not in said[0], said  # nothing is kept yet: nothing about it
+    run(a.toggle)
+    return a.notice[0]
+
+
+# what is said about the recording is said only once it is kept, and says where it is
+a.cfg["dictation"]["typing"] = "instant"
+assert both_stops(False).endswith(UNSAVED), a.notice
+assert both_stops(True).endswith(SAVED), a.notice
+a.cfg["dictation"]["typing"] = "end"; said.clear(); a.toggle(); run(a.toggle)
+assert said[-1].endswith(SAVED), said
+a.cfg["history"]["keep_audio"] = False
+# Esc while recording, or a silent tap: nothing kept, nothing said about a recording
+a.cfg["dictation"]["typing"] = "instant"
+a.history.clear(); said.clear(); a.toggle(); until_failed(1); a.cancel()
+wait_until(lambda: a.pending == 0, what="the cancel")
+assert not a.history and said and not [t for t in said if "History" in t or "Not saved" in t], (said, list(a.history))
+a.recorder.stop = lambda: (setattr(a.recorder, "active", False), np.zeros(16000, np.float32))[1]
+a.history.clear(); said.clear(); a.toggle(); until_failed(1); run(a.toggle)
+assert not a.history and said and not [t for t in said if "History" in t or "Not saved" in t], (said, list(a.history))
+del a.recorder.stop
+
+# the load at the key press is quiet about no room: the dictation's own job tells, once
+loads, usual_load = [], a.engine.load
+def counted(*x, **k):
+    try:
+        usual_load(*x, **k)
+    finally:
+        loads.append(1)
+a.engine.load = counted
+a.cfg["dictation"]["typing"] = "end"
+for found, told in ((0.0, 1), (64.0, 0)):  # still no room at the stop / room by then
+    a.engine.unload(); free[0] = 0.0; a.history.clear(); said.clear(); sounds.clear(); calls.clear(); loads.clear()
+    a.notice, a.error = ("", 0.0), ""
+    a.toggle(); wait_until(lambda: loads and not a.loading, what="the key press's load")
+    assert not said and "error" not in sounds and not a.error, (said, sounds, a.error)
+    free[0] = found
+    run(a.toggle)
+    assert sounds.count("error") == told and len([t for t in said if "Not enough memory" in t]) == told, (said, sounds)
+    assert bool([c for c in calls if c[0] == "paste"]) == (not told), calls
+# one asked for from the menu still tells
+a.engine.unload(); free[0] = 0.0; said.clear(); sounds.clear()
+a.jobs.put(("load", None))
+wait_until(lambda: said and not a.loading, what="the menu's load")
+assert said[0].startswith("Not enough memory") and sounds == ["error"], (said, sounds)
+a.engine.load = usual_load
+
+# a recording not yet text is never dropped for newer ones
+clip = np.full(16000, 0.1, np.float32)
+audio_of = lambda: [e["audio"] is not None for e in a.history]
+a.history.clear(); a.engine.unload(); free[0] = 0.0
+for i in range(12):
+    a.toggle(); run(a.toggle)
+assert len(a.history) == 12 and all(audio_of()), audio_of()  # past the list's length
+failed = list(a.history)
+for i in range(11):
+    a.remember(f"fine {i}", clip)
+assert [e["text"] for e in a.history] == [A.FAILED_TEXT] * 12 + ["fine 10"] and all(audio_of()), list(a.history)
+free[0] = 64.0; run(lambda: a.again(failed[0]))  # text now: an ordinary entry, which makes way
+assert failed[0]["text"] == "hello there"
+a.remember("later", clip)
+assert not [e for e in a.history if e is failed[0]] and len(a.history) == 12, [e["text"] for e in a.history]
+# cut off by sleep before it was text: kept too; Esc is the owner's own choice
+a.history.clear()
+slept = a._remember(A.UNTRANSCRIBED, clip)[1]; a._mark_slept(entry=slept)
+cancelled = a._remember(A.UNTRANSCRIBED, clip)[1]
+for i in range(3):
+    a.remember(f"fine {i}", clip)
+assert slept["audio"] is not None and cancelled["audio"] is None, (slept, cancelled)
+# the bound on what is held: the oldest goes, never the newest
+usual_bytes, A.OWED_BYTES = A.OWED_BYTES, 3 * clip.nbytes
+a.history.clear()
+for i in range(5):
+    a.remember(A.FAILED_TEXT, clip)
+assert audio_of() == [False, False, True, True, True], audio_of()
+A.OWED_BYTES = 0
+a.remember(A.FAILED_TEXT, clip)
+assert audio_of()[-1] and sum(audio_of()) == 1, audio_of()
+A.OWED_BYTES = usual_bytes
+# one whose recording is on disk needn't stay in memory
+a.cfg["history"]["keep_audio"] = True
+a.history.clear()
+saved = a._remember(A.FAILED_TEXT, clip)[1]
+for i in range(3):
+    a.remember(f"fine {i}", clip)
+assert saved["audio"] is None and len(a.recording_entry(saved["id"])["audio"]) == len(clip), saved
+a.cfg["history"]["keep_audio"] = False
 print("app paths: ok"); print("status:", a.status_text())
 a.server.stop()

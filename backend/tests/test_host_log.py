@@ -164,21 +164,23 @@ def build_swift(name, source):
 def the_host_ends_the_app_on_each_signal_and_quits_the_engine_in_order():
     """The host's real signal block and applicationWillTerminate, cut out of Host.swift and run: each of SIGTERM, SIGINT
     and SIGHUP reaches the terminate path; at the quit the engine's stdin is closed first (it quits by itself on that),
-    SIGTERM only after 4 s, so an engine that ends on EOF is not sent a signal and one that ignores EOF still ends."""
+    SIGTERM only after 4 s, so an engine that ends on EOF is not sent a signal and one that ignores EOF still ends; what
+    mac-driver left in other apps is put back once, after the engine has ended (it can't ask for more by then)."""
     signals = HOST.split("var signalSources")[1].split("app.setActivationPolicy")[0]
     quit_fn = re.search(r"    func applicationWillTerminate\(.*?\n    }\n", HOST, re.S)
     assert signals and quit_fn, "Host.swift has no signal block or no applicationWillTerminate"
     src = ("import AppKit\nimport Foundation\n"
-           "class Stub: NSObject, NSApplicationDelegate {\n"
+           "class Eyes { var ends: [Bool] = []; var engine: Process?; func end() { ends.append(engine!.isRunning) } }\n"
+           "class Stub: NSObject, NSApplicationDelegate {\n    let driver = Eyes()\n"
            "    var backend: Process?\n    var toChild: FileHandle?\n    var quitting = false\n    var logHandle: FileHandle?\n"
            + quit_fn.group(0) +
            "}\nlet args = CommandLine.arguments\n"
            "if args[1] == \"quit\" {\n"  # the quit on its own: a child that reads its stdin and ends, or keeps running after EOF
            "    let stub = Stub(); let p = Process(); let pipe = Pipe()\n"
            "    p.executableURL = URL(fileURLWithPath: args[2]); p.arguments = [\"-c\", args[3]]; p.standardInput = pipe\n"
-           "    try! p.run(); stub.backend = p; stub.toChild = pipe.fileHandleForWriting\n"
+           "    try! p.run(); stub.backend = p; stub.driver.engine = p; stub.toChild = pipe.fileHandleForWriting\n"
            "    let t0 = Date(); stub.applicationWillTerminate(Notification(name: Notification.Name(\"x\")))\n"
-           "    print(String(format: \"%.1f %@\", Date().timeIntervalSince(t0), p.isRunning ? \"running\" : \"ended\"))\n"
+           "    print(String(format: \"%.1f %@ %@\", Date().timeIntervalSince(t0), p.isRunning ? \"running\" : \"ended\", stub.driver.ends == [false] ? \"tidied\" : \"left\"))\n"
            "    exit(0)\n}\n"
            "class Terminate: NSObject, NSApplicationDelegate {\n"
            "    func applicationWillTerminate(_ n: Notification) { print(\"terminate path ran\"); fflush(stdout) }\n}\n"
@@ -196,13 +198,13 @@ def the_host_ends_the_app_on_each_signal_and_quits_the_engine_in_order():
     marker = work / "eof"
     reads = f"import sys; sys.stdin.read(); open({str(marker)!r}, 'w').write('eof')"
     ran = subprocess.run([str(binary), "quit", sys.executable, reads], capture_output=True, text=True, timeout=30)
-    took, state = ran.stdout.split()
-    assert state == "ended" and float(took) < 3.5 and marker.read_text() == "eof", (ran.stdout, ran.stderr)  # EOF was enough: no 4 s wait
+    took, state, eyes = ran.stdout.split()
+    assert eyes == "tidied" and state == "ended" and float(took) < 3.5 and marker.read_text() == "eof", (ran.stdout, ran.stderr)  # EOF was enough: no 4 s wait
     marker.unlink()
     stubborn = reads + "; import time; time.sleep(60)"  # ignores the EOF: SIGTERM after 4 s
     ran = subprocess.run([str(binary), "quit", sys.executable, stubborn], capture_output=True, text=True, timeout=30)
-    took, state = ran.stdout.split()
-    assert state == "ended" and 3.5 < float(took) < 8 and marker.read_text() == "eof", (ran.stdout, ran.stderr)
+    took, state, eyes = ran.stdout.split()
+    assert eyes == "tidied" and state == "ended" and 3.5 < float(took) < 8 and marker.read_text() == "eof", (ran.stdout, ran.stderr)
 
 
 def an_engine_whose_stdin_closes_runs_its_quit_and_ends():

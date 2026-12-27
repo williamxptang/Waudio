@@ -110,7 +110,8 @@ assert post, "Host.swift's VoiceOver announcement not found"
 copy = host[:cut].replace("panel.alphaValue = 1", "panel.alphaValue = 0").replace(post.group(0), "spoken.append(text)\n")
 work = Path(tempfile.mkdtemp())
 (work / "main.swift").write_text(copy + DRIVER)
-built = subprocess.run(["swiftc", "-o", str(work / "pill"), str(work / "main.swift"), str(SRC / "APISocket.swift")],
+built = subprocess.run(["swiftc", "-o", str(work / "pill"), str(work / "main.swift"), str(SRC / "APISocket.swift"),
+                        str(SRC / "MacDriver.swift")],
                        capture_output=True, text=True, timeout=180)
 assert built.returncode == 0, built.stderr[-2000:]
 if realtime("the pill's notices, each checked at a set moment of its seconds"):  # a busy machine's clock drifts

@@ -82,7 +82,7 @@ def everything_is_refused_unless_developer_mode_is_on():
 def loaded_models_and_their_workers_memory():
     a, api = app()
     got = api.dev_models()
-    assert got["asr"]["model"] is None and got["tts"]["model"] is None and got["memory_gb"] == {"asr": None, "tts": None}
+    assert got["asr"]["model"] is None and got["tts"]["model"] is None and got["memory_gb"] == {"asr": None, "tts": None, "ocr": None, "llm": None}
     assert got["process"]["port"] == a.server.port and got["process"]["version"] and got["process"]["last_error"] is None
     log = A.osd.log_dir() / A.LOG_FILE
     log.write_text("2026-11-05 10:00:01,000 ERROR transcribe: boom\n2026-11-05 10:00:02,000 INFO fine again\n"

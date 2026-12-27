@@ -40,7 +40,7 @@ def the_button_follows_wbridges_state_and_its_questions_name_the_calls_in_flight
     assert "running since" in seen["status"] and "Version 0.1.56" in seen["status"], seen["status"]
     flat = seen["status"].replace("\n", " ")
     assert "Claude: login from a saved token" in flat and "deepseek: key set, https://api.deepseek.example" in flat, flat  # Wbridge's own facts
-    assert "gpubox: not answering, serving qwen-test.gguf, https://gpu.example:8443" in flat, flat
+    assert "gpubox: not answering, https://gpu.example:8443" in flat, flat
     assert seen["amber"] == ["lab: no key yet", "Programs: 28 calls, 3 fallbacks", "opencode: 25 calls, 3 fallbacks",  # Overview
                              "lab: https://lab.example/v1, no key yet"], seen["amber"]  # the Services tab's facts
     assert "chat: 12 calls, 0 fallbacks" in flat and "alpha: 12 calls, 0 fallbacks" in flat and "notes-app: 3 calls, 0 fallbacks" in flat, flat

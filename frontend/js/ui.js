@@ -64,6 +64,7 @@ const ICONS = {
   keyboard: '<rect x="2.5" y="5.5" width="15" height="9" rx="2"/><path d="M6 9h.01M9 9h.01M12 9h.01M15 9h.01M7 12h6"/>',
   dictate: '<path d="M10 3a2.5 2.5 0 0 1 2.5 2.5v4a2.5 2.5 0 0 1-5 0v-4A2.5 2.5 0 0 1 10 3z"/><path d="M5 9.5a5 5 0 0 0 10 0M10 14.5V17"/>',
   speech: '<path d="M3.5 8v4h3l4 3.5v-11L6.5 8z"/><path d="M13.5 7.5a3.5 3.5 0 0 1 0 5M15.5 5.5a6.5 6.5 0 0 1 0 9"/>',
+  driver: '<path d="M5 3.5l10 6-4.5 1.2-2.3 4.3z"/><path d="M11 11.5l3.5 4"/>',
   llm: '<path d="M3.5 4.5h13v9h-7l-3.5 3v-3H3.5z"/><path d="M7 8h6M7 10.5h4"/>',
   history: '<circle cx="10" cy="10" r="7"/><path d="M10 6v4l2.5 2"/>',
   model: '<path d="M10 2.5l6.5 3.75v7.5L10 17.5l-6.5-3.75v-7.5z"/><path d="M3.5 6.25L10 10l6.5-3.75M10 10v7.5"/>',

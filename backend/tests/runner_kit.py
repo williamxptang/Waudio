@@ -58,9 +58,10 @@ def room():
         yield
 
 
-def pair(marks, wait=3):
+def pair(marks, wait=15):
     """Two files that pass only side by side: each says it has started, then waits for the other, `wait` seconds at
-    most (where one at a time is what a check expects, a shorter wait: files side by side would still meet in it)."""
+    most: long, since a busy machine can take many seconds to start the second, and it ends as soon as they meet (where
+    one at a time is what a check expects, a shorter wait: it is waited out in full)."""
     source = ("import pathlib, sys, time\n"
               f"marks = pathlib.Path({str(marks)!r})\n"
               "(marks / (pathlib.Path(__file__).stem + '.on')).write_text('')\n"

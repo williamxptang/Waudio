@@ -1,8 +1,8 @@
 // Model → TTS (read aloud): the persona voice models found in [read] models_dir (0.6B, or one you
-// build) to choose from, load / unload, idle unload.
+// build) to choose from, load / unload.
 import { api } from "../../api.js";
 import { field, group, h, toast } from "../../ui.js";
-import { hideSwitch, hiding, idleSelect, routeSlice, whereItRuns } from "./common.js";
+import { hideSwitch, hiding, routeSlice, whereItRuns } from "./common.js";
 import { gear, keyed, withOptions } from "./choices.js";
 
 export const id = "tts";
@@ -60,7 +60,6 @@ export function render(state, { save, rerender }) {
       h("div", { class: "model-list" }, ...cards),
       hideSwitch(state, save)),
     group("Memory",
-      field("Unload when idle", "Free the voice model's memory after a while without reading aloud. Shorter frees it sooner, but the next reading waits while it loads again (a few seconds; longer for Breeze with a persona).",
-        idleSelect(r.unload_after_minutes ?? 10, (v) => save("read", "unload_after_minutes", v)))),
+      field("Stays loaded", "So reading starts at once. How much memory models may use: General → Memory for models.")),
   ];
 }

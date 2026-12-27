@@ -7,6 +7,7 @@ import threading
 
 import numpy as np
 
+from ..budget import estimate, room
 from ..engine import tts
 from ..engine.safeguards import STOP_RULES
 from . import protocol
@@ -60,6 +61,9 @@ class RemoteTts:
         self.worker = None
         self.loaded_model = None
         self.lock = threading.Lock()  # the reader and the hub may both load or unload it
+        self.budget = None  # the app's memory budget (budget.py), asked before a load; None: no check
+        self.busy = 0  # speeches under way: release() leaves the model alone
+        self.busy_lock = threading.Lock()
         self.options = lambda model: {}  # model path -> the owner's sampling for it (app.py sets it; read each call)
 
     @property
@@ -79,15 +83,29 @@ class RemoteTts:
 
     def load(self):
         with self.lock:
-            if self.worker and (self.loaded_model != self.cfg["model"] or not self.worker.alive):
+            swapped = bool(self.worker and (self.loaded_model != self.cfg["model"] or not self.worker.alive))
+            if swapped:
                 self._unload()
             if not self.worker:
-                self.worker = Worker({"kind": "tts", "cfg": dict(self.cfg)}, cmd=self.cmd, over_network=self.over_network)
-                self.loaded_model = self.cfg["model"]
+                with room(self.budget, "tts", lambda: estimate(self.cfg["model"]), swapped):
+                    self.worker = Worker({"kind": "tts", "cfg": dict(self.cfg)}, cmd=self.cmd, over_network=self.over_network)
+                    self.loaded_model = self.cfg["model"]
 
     def unload(self):
         with self.lock:
             self._unload()
+
+    def release(self):
+        """Unload if idle, never waiting (the memory budget) -> whether it did."""
+        if not self.lock.acquire(blocking=False):
+            return False
+        try:
+            if not self.worker or self.busy:
+                return False
+            self._unload()
+            return True
+        finally:
+            self.lock.release()
 
     def _unload(self):
         if self.worker:
@@ -99,9 +117,11 @@ class RemoteTts:
         """TtsEngine.speak, in the worker (sampling: a caller's own for this reading, over the owner's options). should_stop is checked here (every POLL_S and after each chunk):
         once true the worker is told to stop, and no chunk after it is played. A worker that has died
         (WorkerDied) took the model with it: loaded is then False, and the next piece loads it again."""
-        self.load()
-        events = {"chunk": lambda args, arrays: on_chunk(arrays[0])} if on_chunk else {}
+        with self.busy_lock:
+            self.busy += 1
         try:
+            self.load()
+            events = {"chunk": lambda args, arrays: on_chunk(arrays[0])} if on_chunk else {}
             _, (audio,) = self.worker.call("speak", {"text": text, "voice": voice, "persona_text": persona_text,
                                                      "mood": isinstance(persona_text, tts.Moody),  # a str subclass: lost in the pipe
                                                      "speed": speed, "cfg": dict(self.cfg), "stream": on_chunk is not None,
@@ -111,6 +131,9 @@ class RemoteTts:
             if type(e).__name__ == "VoiceMissing":
                 raise tts.VoiceMissing(str(e)) from None
             raise
+        finally:
+            with self.busy_lock:
+                self.busy -= 1
         return audio
 
 

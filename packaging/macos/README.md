@@ -3,10 +3,12 @@
 | File | Does |
 |---|---|
 | [`Host.swift`](Host.swift) | the app itself: starts the backend as a child (so macOS gives the permissions to Waudio, not Python); **owns the permission checks and prompts** and reports them to the backend over stdin; opens the settings window (WKWebView) with a Dock icon while it is open; quits with the backend |
+| [`MacDriver.swift`](MacDriver.swift) | mac-driver's eyes in the app: the front window's controls and picture, the ring that shows what would be used, the owner's own mouse ([mac-driver](../../backend/waudio/mac_driver/README.md)) |
 | [`Info.plist`](Info.plist) | bundle info; `WAPython` is filled in at build time (`WASource`, the checkout it was built from, is information only) |
 | `Info.plist` NSServices | "Read Aloud with Waudio" / "Stop Reading with Waudio" in the Services menu; Host.swift's ServiceProvider sends the text to the engine as `WAUDIO_READ ["…"]` |
 | [`Helper-Info.plist`](Helper-Info.plist) | bundle info of the two helpers, `Contents/Helpers/Waudio Engine.app` (the backend) and `Waudio Models.app` (a model worker, one per loaded model, gone when it unloads): Python under Waudio's name and icon, so Activity Monitor shows them rather than "Python" |
 | [`build_app.sh`](build_app.sh) | `swiftc` + hand-assembled `.app` + signature (Apple Development identity, else ad-hoc) → `~/Applications/Waudio.app` |
+| [`copy_llm_engine.py`](copy_llm_engine.py) | `python3 packaging/macos/copy_llm_engine.py`: copies oMLX 0.8.7's engine (its Python, code and the libraries the engine imports, about 860 MB of APFS clones) out of the oMLX app into `~/Library/Application Support/Waudio/mac-driver/engine`, for mac-driver's language model; run once, and again when a newer Waudio asks for another oMLX version |
 
 The other Mac-specific code is Python: [`backend/waudio/platforms/macos.py`](../../backend/waudio/platforms/macos.py)
 (keys, paste, Caps Lock, permissions, folder picker, login item).

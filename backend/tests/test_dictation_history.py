@@ -131,7 +131,7 @@ for when in ("speaking", "after the stop", "cancelled", "cancelled after a Retur
     assert len(new) == 1 and new[0]["text"] == f"Some words {A.FAILED_TEXT}" and new[0]["audio"] is a.recorder.audio, (when, new)
 FakeRec.snapshot = real_snapshot
 # ... and when you cancel it from the menu after it failed (✕ Cancel keeps the recording, as Esc does)
-cancel_item = next(i for i in a.menu().items if str(i).startswith("✕ Cancel"))
+cancel_item = next(i for i in a.menu().items if str(i).startswith("Cancel dictation"))
 FakeEngine.loaded = False; fresh(); seen = {id(e) for e in a.history}
 wait_until(lambda: ("note", "Transcribing failed — Settings → Troubleshoot") in sent, what="it to fail while you speak")
 cancel_item(None)  # off the menu's thread (as Esc): History has it once that thread is done

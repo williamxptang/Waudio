@@ -42,7 +42,7 @@ def files_start_one_at_a_time_so_each_shows_before_the_next():
 @check
 def files_run_side_by_side_up_to_the_number_of_workers():
     """With two workers, two files run at the same time; with one, one after the other."""
-    cases = [(2, 3, {"test_one.py": "ok", "test_two.py": "ok"}),  # (workers, how long each waits, each file's state)
+    cases = [(2, 15, {"test_one.py": "ok", "test_two.py": "ok"}),  # (workers, how long each waits, each file's state)
              (1, 1.5, {"test_one.py": "failed", "test_two.py": "ok"})]
     assert cases
     for workers, wait, expected in cases:
@@ -84,9 +84,13 @@ def a_file_marked_alone_and_a_real_model_run_have_nothing_beside_them():
     """A file whose first lines say `# alone: <why>`, and a real-model run (a slow run, with its arguments), run with
     no other file beside them; the others still run side by side."""
     times = Path(tempfile.mkdtemp())
-    body = ("import pathlib, psutil, sys, time\nstart = psutil.Process().create_time()\ntime.sleep(1)\n"
-            f"(pathlib.Path({str(times)!r}) / (pathlib.Path(__file__).stem + '-' + '-'.join(sys.argv[1:]))).write_text(f'{{start}} {{time.time()}}')\n")
-    d = folder({"test_a.py": body, "test_b.py": body, "test_c.py": body,
+    start = "import pathlib, psutil, sys, time\nstart = psutil.Process().create_time()\n"
+    end = (f"(pathlib.Path({str(times)!r}) / (pathlib.Path(__file__).stem + '-' + '-'.join(sys.argv[1:]))).write_text(f'{{start}} {{time.time()}}')\n")
+    body = start + "time.sleep(1)\n" + end
+    marks = Path(tempfile.mkdtemp())  # the others wait for each other: a busy machine can start one seconds after another
+    meet = (start + f"marks = pathlib.Path({str(marks)!r})\n(marks / pathlib.Path(__file__).stem).write_text('')\n"
+            "until = time.monotonic() + 15\nwhile len(list(marks.iterdir())) < 2 and time.monotonic() < until:\n    time.sleep(0.05)\n" + end)
+    d = folder({"test_a.py": meet, "test_b.py": meet, "test_c.py": meet,
                 "test_lonely.py": "# alone: it measures real time\n" + body, "test_model.py": body})
     with room():
         results = runner.run(runner.plan(d, every=True, slow={("test_model.py", "--real"): 20}, fast_limit=20),

@@ -97,7 +97,7 @@ threading.Thread(target=a.worker, daemon=True).start()  # the transcription jobs
 a.recorder.audio = np.random.default_rng(1).normal(0, 0.1, int(1.5 * 16000)).astype(np.float32)
 settled = lambda: not a.pending and not a.running and a.jobs.empty()
 real_snapshot, real_cancel = FakeRec.snapshot, a.cancel
-cancel_item = next(i for i in a.menu().items if str(i).startswith("✕ Cancel"))
+cancel_item = next(i for i in a.menu().items if str(i).startswith("Cancel dictation"))
 a.recorder.audio = np.random.default_rng(1).normal(0, 0.1, int(1.5 * 16000)).astype(np.float32)
 
 # a pass in flight that fails after the dictation was already kept (cancelled with Esc, or cut off by sleep after the

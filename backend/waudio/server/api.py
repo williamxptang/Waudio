@@ -44,6 +44,7 @@
     POST read/models/pick       native folder picker -> sets [read] models_dir; read/models/rescan
     GET  ocr/models             the OCR models in [ocr] models_dir (listed only: the app doesn't read pages yet; the OCR harness does)
     POST ocr/models/pick        native folder picker -> sets [ocr] models_dir -> OCR models found
+    mac-driver and this Mac's language model (driver/…): see driver_api.py
     POST services/open, services/refresh   Keyboard settings (a Services key); re-read the list
     GET  history                [?q=&offset=&limit=] your dictations, newest first (q: words to find)
                                 the recent ones History on disk doesn't have (History off…) first, while their recording is kept ("mem")
@@ -66,9 +67,10 @@ from pathlib import Path
 
 from .. import LOG_FILE, NAME, __version__
 from .. import browsers, platforms as osd
+from ..budget import PERCENTS
 from ..engine import breeze, models, ocr, persona, script, tts
 from ..input.shortcut import ShortcutError, check, describe
-from . import hub_api, logs
+from . import driver_api, hub_api, logs
 
 log = logging.getLogger("waudio")
 
@@ -128,9 +130,10 @@ ROUTES = {
 
 
 ROUTES.update(hub_api.ROUTES)  # the hub and the model server (server/hub_api.py)
+ROUTES.update(driver_api.ROUTES)  # mac-driver and this Mac's language model (server/driver_api.py)
 
 
-class Api(hub_api.HubApi):
+class Api(driver_api.DriverApi, hub_api.HubApi):
     def __init__(self, app):
         self.app = app
 
@@ -634,12 +637,14 @@ class Api(hub_api.HubApi):
                 if isinstance(value, str):
                     value = [w for w in value.replace("，", ",").split(",")]
                 value = [str(w).strip()[:60] for w in value if str(w).strip()][:100]
-            case "engine", "load_at_start":
-                value = bool(value)
-            case "engine", "unload_after_minutes":
+            case "memory", "limit_percent":
+                low, high = PERCENTS
+                if isinstance(value, bool) or not isinstance(value, (int, float)) or value != value \
+                        or not low <= value <= high or value != int(value):
+                    raise ValueError(f"memory for models is a whole number from {low} to {high} %")
                 value = int(value)
-                if not 0 <= value <= 1440:
-                    raise ValueError("between 0 and 1440 minutes")
+            case "memory", "load_at_start":
+                value = bool(value)
             case "engine", "models_dir":
                 if not Path(str(value)).expanduser().is_dir():
                     raise ValueError(f"no folder at {value}")
@@ -674,6 +679,7 @@ class Api(hub_api.HubApi):
                     read_keys = None  # an unusable read shortcut in the file can't clash
                 if value == read_keys:
                     raise ValueError("that is the read-aloud shortcut")
+                driver_api.clash(cfg, "shortcut", value)
             case "shortcut", "mode":
                 check(cfg["shortcut"]["keys"], value)
             case "shortcut", "double_tap_ms":
@@ -747,6 +753,7 @@ class Api(hub_api.HubApi):
                 value = check(value)[0]
                 if value == check(cfg["shortcut"]["keys"], cfg["shortcut"]["mode"])[0]:
                     raise ValueError("that is the dictation shortcut")
+                driver_api.clash(cfg, "read", value)
             case "read", "model":
                 folder = Path(str(value)).expanduser()
                 try:
@@ -796,12 +803,6 @@ class Api(hub_api.HubApi):
                 if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value <= 600:
                     raise ValueError("keep the speaker open 0 to 600 seconds")
                 value = int(value)
-            case "read", "unload_after_minutes":
-                if isinstance(value, bool) or float(value) != int(float(value)):
-                    raise ValueError("a whole number of minutes")
-                value = int(value)
-                if not 0 <= value <= 1440:
-                    raise ValueError("between 0 and 1440 minutes")
             case "history", "keep" | "keep_audio":
                 if not isinstance(value, bool):
                     raise ValueError(f"{key} is true or false")
@@ -834,6 +835,8 @@ class Api(hub_api.HubApi):
             case "ui", "theme":
                 if value not in ("system", "light", "dark"):
                     raise ValueError(f"unknown theme {value!r}")
+            case ("llm" | "mac_driver"), _:
+                value = driver_api.validate(cfg, section, key, value)
             case "hub", _:  # checked whole, as the hub reads it (a mistake named; nothing saved)
                 from ..hub.settings import KEYS as HUB_KEYS, parse as parse_hub
                 if key not in HUB_KEYS:

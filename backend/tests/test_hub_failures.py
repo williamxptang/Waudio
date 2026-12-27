@@ -13,7 +13,7 @@ twice. (The LLM is Wbridge's alone: its failures are its own, passed on as it sa
 """
 import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
 # needs: macos
-import base64, http.client, json, socket, time
+import base64, http.client, http.server, json, socket, threading, time
 import numpy as np
 from modelserver_kit import timed, wait_for
 from hub_kit import MacStandin, Odd, ask, hub, log_lines, server, server_dictation_cut, png, stop_all, wav_clip
@@ -332,7 +332,31 @@ def home_again_is_taken_at_once_and_a_call_is_never_sent_twice():
     for s_ in (away, dropping):
         s_.shutdown(); s_.server_close()
 
+def a_model_server_slow_to_answer_is_not_called_off():
+    """Over a slow link an answer can take 5 s and more though the server is well."""
+    from waudio.hub import backends as B
+    from waudio.server import hub_api
+    class Slow(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            time.sleep(6.3)
+            out = json.dumps({"server": {"version": "1"}, "engines": {}}).encode()
+            self.send_response(200); self.send_header("Content-Length", str(len(out))); self.end_headers(); self.wfile.write(out)
+        def log_message(self, *a): pass
+    slow = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=slow.serve_forever, daemon=True).start()
+    url, got = f"http://127.0.0.1:{slow.server_port}", {}
+    try:
+        both = [threading.Thread(target=lambda: got.update(probe=B.ModelServer(url).probe())),
+                threading.Thread(target=lambda: got.update(page=hub_api._server_call(url, "GET", "/status")[0]))]
+        for t in both: t.start()
+        for t in both: t.join(20)
+        assert got == {"probe": (True, True, "server 1"), "page": 200}, got
+    finally:
+        slow.shutdown(); slow.server_close()
+
+
 try:
+    timed(a_model_server_slow_to_answer_is_not_called_off)
     timed(a_backend_that_never_answers_is_given_up_on_and_the_next_answers)
     timed(busy_with_retry_after_is_passed_on_when_there_is_no_other)
     timed(an_unusable_answer_is_the_next_backends_turn)

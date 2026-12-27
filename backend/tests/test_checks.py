@@ -94,6 +94,7 @@ def def_engine(**kw):
 def each_failure_is_named_and_coloured():
     def cut(a): a.cfg["engine"]["model"] = model_folder(cut=True)
     def no_memory(a): osd.free_memory_gb = lambda: 0.0
+    def over_limit(a): a.budget._total = lambda: 8  # a "Mac" whose limit holds no model
     def deaf_mic(a): microphone.probe = lambda seconds=1.0: ("Test Mic", 0.0)
     def no_mic(a):
         def gone(seconds=1.0): raise RuntimeError("no input device")
@@ -112,6 +113,7 @@ def each_failure_is_named_and_coloured():
         (def_engine(secs=9.0), "model-test", "yellow", "pane"),
         (def_engine(fails="out of memory"), "model-test", "red", "pane"),
         (cut, "model-files", "red", "pane"), (no_memory, "model-memory", "yellow", "pane"),
+        (over_limit, "model-memory", "yellow", "pane"),
         (deaf_mic, "microphone", "yellow", "pane"), (no_mic, "microphone", "red", "checks"),  # allowed, but no device: run again (refused: test_audio_devices.py)
         (dictating, "microphone", "yellow", "pane"), (dead_listener, "listener", "red", "restart"),
         (secure_input, "secure-input", "yellow", "pane"), (warned_shortcut, "shortcut-warning", "yellow", "pane"),

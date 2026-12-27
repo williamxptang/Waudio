@@ -13,7 +13,7 @@ import json, shutil, struct, sys, tempfile, threading, tomllib
 from pathlib import Path
 import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from waudio import config
+from waudio import budget, config
 from waudio import app as A, checks
 from waudio.engine import models
 from waudio.server.api import Api
@@ -48,13 +48,14 @@ def app_with_current(loaded=True, free=64.0):
     tmp = Path(tempfile.mkdtemp()) / "config.toml"; shutil.copy(config.EXAMPLE, tmp); config.PATH = tmp
     osd.data_dir = (lambda d=Path(tempfile.mkdtemp()): d); osd.log_dir = (lambda d=Path(tempfile.mkdtemp()): d)
     osd.speak_audio = lambda text: np.zeros(16000, np.float32)
-    osd.free_memory_gb = lambda: free
+    osd.free_memory_gb = lambda: 64.0  # the current model's own load has room; `free` is what the test finds
     a = A.App(); a.refresh = lambda: None
     current = model_folder("current")
     a.cfg["engine"].update(model=current, backend="mlx_audio")
     threading.Thread(target=a.worker, daemon=True).start()
     if loaded:
         a.engine.load()
+    osd.free_memory_gb = lambda: free
     CLOSED.clear()
     return a, current, tmp
 
@@ -99,12 +100,39 @@ def no_room_asks_before_unloading_the_current_model():
     assert r["ok"] and a.engine.loaded_model == new and saved_model(tmp) == new, r
 
 
+def over_the_memory_limit_it_asks_too():
+    """Both fit in the free memory, but not together within Settings → General's limit."""
+    a, current, tmp = app_with_current()
+    new = model_folder("large", size=200_000)
+    one = budget.estimate(new)
+    a.budget._total = lambda: int(one * 1.5 * budget.GIB / 0.6)  # 60 % holds one and a half of them
+    a.budget.reserve = lambda: 0.0
+    a.cfg["engine"]["model"] = a.engine.loaded_model = model_folder("current-large", size=200_000)
+    r = Api(a).try_model(new)
+    assert r.get("needs_unload") and "may use" in r["why"] and not CLOSED, r
+    r = Api(a).try_model(new, unload_current=True)
+    assert r["ok"] and a.engine.loaded_model == new and not a.budget.loads, r
+
+
 def a_failed_test_after_unloading_loads_the_current_model_again():
     a, current, tmp = app_with_current(free=0.0)
     osd.free_memory_gb = lambda: 0.0 if a.engine.loaded else 64.0
     new = model_folder("big-deaf", how="deaf")
     r = Api(a).try_model(new, unload_current=True)
     assert not r["ok"] and a.engine.loaded and a.engine.loaded_model == current and saved_model(tmp) != new, r
+
+
+def a_failed_test_of_a_model_that_doesnt_fit_beside_the_current_one():
+    """The current one comes back once the trial's room is given up, and the test's own reason is what is told."""
+    a, current, tmp = app_with_current()
+    new = model_folder("large-deaf", how="deaf", size=200_000)
+    large = model_folder("large-current", size=200_000)
+    a.budget._total = lambda: int(budget.estimate(new) * 1.5 * budget.GIB / 0.6)  # 60 % holds one and a half
+    a.budget.reserve = lambda: 0.0
+    a.cfg["engine"]["model"] = a.engine.loaded_model = large
+    r = Api(a).try_model(new, unload_current=True)
+    assert not r["ok"] and "heard" in r["why"], r
+    assert a.engine.loaded and a.engine.loaded_model == large and not a.budget.loads, (a.engine.loaded_model, a.budget.loads)
 
 
 def without_test_speech_a_model_that_runs_is_still_chosen():
@@ -130,7 +158,9 @@ def with_nothing_loaded_a_tight_fit_is_just_tried():
 a_model_that_passes_becomes_the_model()
 a_failing_model_changes_nothing()
 no_room_asks_before_unloading_the_current_model()
+over_the_memory_limit_it_asks_too()
 a_failed_test_after_unloading_loads_the_current_model_again()
+a_failed_test_of_a_model_that_doesnt_fit_beside_the_current_one()
 with_nothing_loaded_a_tight_fit_is_just_tried()
 without_test_speech_a_model_that_runs_is_still_chosen()
 print("model switch checks: ok")

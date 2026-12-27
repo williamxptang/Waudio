@@ -61,7 +61,11 @@ ICON="$PROJECT/packaging/icon/AppIcon.icns"
 [ -f "$ICON" ] || { echo "no icon: run packaging/icon/make_icon.py first" >&2; exit 1; }
 [ ! -e "$OUT" ] || trash "$OUT"  # an older build goes to the Trash, never deleted
 mkdir -p "$OUT/Contents/MacOS" "$OUT/Contents/Resources"
-swiftc -O -o "$OUT/Contents/MacOS/$NAME" "$HERE/Host.swift"
+# (of several files, Swift takes top-level code only from one named main.swift: Host.swift goes in under that name)
+MAIN="$(mktemp -d "${TMPDIR:-/tmp}/waudio-main.XXXXXX")"
+cp "$HERE/Host.swift" "$MAIN/main.swift"
+swiftc -O -o "$OUT/Contents/MacOS/$NAME" "$MAIN/main.swift" "$HERE/MacDriver.swift"
+trash "$MAIN"
 sed -e "s#__NAME__#$NAME#g" -e "s#__BUNDLE_ID__#$BUNDLE_ID#g" -e "s#__VERSION__#$VERSION#g" -e "s#__PYTHON__#$PYTHON#" -e "s#__SOURCE__#$PROJECT#" \
     "$HERE/Info.plist" > "$OUT/Contents/Info.plist"
 cp "$ICON" "$OUT/Contents/Resources/AppIcon.icns"

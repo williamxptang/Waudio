@@ -6,7 +6,7 @@ settings (valid ones to the file, invalid ones refused with why), the speech gat
   python3 backend/tests/test_api_settings.py
 """
 import scratch  # first: run on its own too, its temp files go to a test run's folder (scratch.py)
-import json, shutil, sys, tempfile, threading, urllib.error, urllib.request
+import re, json, shutil, sys, tempfile, threading, urllib.error, urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -107,6 +107,24 @@ def main():
                          ("ui", "hide_unusable")):  # switches: anything truthy is stored as a real bool
         assert setting(section, key, 1)[1]["settings"][section][key] is True
         assert setting(section, key, 0)[1]["settings"][section][key] is False
+
+    # memory for models: a whole number of per cent in range; the old idle timers are no settings any more
+    for good in (10, 75, 45.0):
+        code, r = setting("memory", "limit_percent", good)
+        assert code == 200 and r["settings"]["memory"]["limit_percent"] == int(good), (good, r)
+    assert "limit_percent = 45" in tmp.read_text() and r["memory"]["limit"] == round(r["memory"]["total"] * 0.45), r["memory"]
+    assert set(r["memory"]) == {"total", "limit", "used", "free"}, r["memory"]
+    for bad in (9, 76, 50.5, True, False, "60", None):
+        assert setting("memory", "limit_percent", bad)[0] == 400, bad
+    assert setting("memory", "load_at_start", 0)[1]["settings"]["memory"]["load_at_start"] is False
+    old = {"engine": "load_at_start = false\nunload_after_minutes = 15\n", "read": "unload_after_minutes = 5\n"}
+    text = tmp.read_text()  # an older config still has them: refused all the same
+    for section, lines in old.items():
+        text, n = re.subn(rf"(?m)^(\[{section}\].*\n)", lambda m: m[1] + lines, text)
+        assert n == 1, section
+    tmp.write_text(text)
+    for section, key in (("engine", "load_at_start"), ("engine", "unload_after_minutes"), ("read", "unload_after_minutes")):
+        assert setting(section, key, 1)[0] == 400, (section, key)
 
     # the speech gate (Developer): quietest speech and least speech, in range only
     assert setting("audio", "speech_floor_db", -45)[1]["settings"]["audio"]["speech_floor_db"] == -45 and a.speech_gate() == (-45, 0.25)

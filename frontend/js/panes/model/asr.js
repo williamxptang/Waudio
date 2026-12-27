@@ -1,15 +1,15 @@
 // Model → ASR (dictation): models folder (native picker), the speech-recognition models found there,
-// load / unload, idle unload.
+// load / unload.
 import { api } from "../../api.js";
 import { ask, field, group, h, toast } from "../../ui.js";
-import { hideSwitch, hiding, idleSelect, routeSlice, whereItRuns } from "./common.js";
+import { hideSwitch, hiding, routeSlice, whereItRuns } from "./common.js";
 
 export const id = "asr";
 export const title = "ASR";
 export const note = "Dictation: Qwen3-ASR builds converted for MLX run on this Mac (models it can't run, such as PyTorch originals for Linux or Windows, are hidden — or greyed out with the switch below off).";
 export const slice = (s) => [s.settings.engine.models_dir, s.settings.engine.model, s.settings.ui?.hide_unusable,
-  s.settings.engine.unload_after_minutes, s.status.loaded, s.status.loaded_model, s.status.state === "loading", routeSlice(s, "asr")];
-// Load / Unload sits on the selected model's card; Memory keeps the idle-unload timer.
+  s.status.loaded, s.status.loaded_model, s.status.state === "loading", routeSlice(s, "asr")];
+// Load / Unload sits on the selected model's card.
 
 let cache = { dir: null, models: [] };  // last scan, so polling re-renders don't re-scan
 const trial = { testing: null, failed: {} };  // the model being tested; why a tested one failed (path -> why)
@@ -99,7 +99,6 @@ export function render(state, { save, rerender, refresh }) {
       list,
       hideSwitch(state, save)),
     group("Memory",
-      field("Unload when idle", "Free the memory after a while without dictating. Shorter frees it sooner, but the next dictation waits while it loads again (about a second; it loads while you speak).",
-        idleSelect(e.unload_after_minutes ?? 0, (v) => save("engine", "unload_after_minutes", v)))),
+      field("Stays loaded", "So dictation answers at once. How much memory models may use: General → Memory for models.")),
   ];
 }

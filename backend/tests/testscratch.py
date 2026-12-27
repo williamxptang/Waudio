@@ -4,7 +4,7 @@ under the system temp folder, and its length is not checked there).
 
     run = testscratch.start_run("waudio")      # /tmp/ts/waudio/<6 hex>/ (Windows: ts under the temp folder) ; TMPDIR & co. point at it; older dead runs removed when SWEEP is on
     with testscratch.gate("waudio"): ...       # one full suite at a time on this machine
-    with testscratch.small_slot("waudio"): ... # at most SMALL_RUNS narrow runs beside it (start_run takes one for life)
+    with testscratch.small_slot("waudio"): ... # at most small_runs() narrow runs beside it (start_run takes one for life)
     key = testscratch.green_key(args)          # this exact state: green_before(project, key), mark_green(project, key)
     testscratch.run_named("waudio", run)       # this program again, from a copy of its Python named "waudio-tests"
     testscratch.written_self()                 # bytes this process has written to disk so far
@@ -27,6 +27,7 @@ import re
 import secrets
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import sysconfig
@@ -47,11 +48,16 @@ ENV = ("TMPDIR", "TMP", "TEMP", "MAC_CHROMIUM_TMPDIR")  # Chrome on macOS reads 
 MAX_RUN_PATH = 40  # for Unix socket paths (104 bytes on macOS); not checked on Windows, whose own AF_UNIX limit (about 108) is not tested
 NAME_ENV = "TEST_SCRATCH_NAME"  # the name every Python of a run shows in ps, top and Activity Monitor; "" turns naming off
 TRIED_ENV = "TEST_SCRATCH_NAME_TRIED"  # interpreters the run started again from, or could not: no process of it tries again
+LOCKS_ENV = "TEST_SCRATCH_LOCKS"  # the run lock's file numbers, for the one step of a restart
 SWEEP = True  # on: finished runs are removed for good. Off: macOS clears /tmp after 3 days and at boot
 _held = []  # lock fds kept open for the life of the process
 _slots = []  # the slots this process holds now (gate): a restart would give them up
-SMALL_RUNS = 2  # narrow runs on the machine at once (a full suite has the gate instead)
+SMALL_RUNS = 6  # narrow runs at once on the largest machine (a full suite has the gate instead); small_runs says how many here
+SMALL_ALWAYS = 2  # these places are open on every machine; the ones past them only while memory has room
+CORES_A_RUN, GIB_A_RUN = 3, 8  # what a machine has for each place it offers
+SMALL_MEMORY = 0.75  # the runs in the places past the first two may bring memory up to this share, each counted at GIB_A_RUN
 _small = []  # the small slot's lock fd, when this process holds one
+_host = []  # this machine's port for memory figures (macOS): asked for once, each asking keeps one
 _first = None  # the environment, site-packages and other import places of green_key's first call
 _WALK_CAP = 20_000  # files and folders looked at in the places outside the repository, before a run goes unkeyed
 _heads = {}  # key -> the short HEAD it was made on
@@ -60,6 +66,26 @@ _heads = {}  # key -> the short HEAD it was made on
 _NOISE = re.compile(r"_|SHLVL|PWD|OLDPWD|TERM.*|COLUMNS|LINES|CLAUDE.*|CODEX.*|AI_AGENT|SECURITYSESSIONID|TERM_SESSION_ID|ITERM_SESSION_ID|SSH.*|XPC.*|__CF.*|"
                     r"TMPDIR|TMP|TEMP|MAC_CHROMIUM_TMPDIR|TEST_SCRATCH.*|TEST_GATE.*|TEST_SLOT.*|TEST_AGAIN|"
                     r"PYTEST_CURRENT_TEST|PYTEST_VERSION")
+
+
+class Busy(SystemExit):
+    """A slot stayed taken for the whole wait: nothing ran. Ends the program with 75 (try again later), as the machine
+    guard does, never with a test failure's 1."""
+
+    def __init__(self, line):
+        super().__init__(75)
+        self.line = f"{line}. Nothing ran; run it again when that one is done"
+
+    def __str__(self):
+        return self.line
+
+
+def _busy(line):
+    # under pytest it is also pytest's own exit: raised in a conftest's pytest_configure, it ends the run with 75, no crash
+    outcomes = sys.modules.get("_pytest.outcomes")
+    busy = Busy(line) if outcomes is None else type("Busy", (Busy, outcomes.Exit), {"msg": line, "returncode": 75})(line)
+    print(busy.line, file=sys.stderr, flush=True)
+    raise busy
 
 
 def _own_plain_dir(path):
@@ -78,6 +104,11 @@ def start_run(project, slot=True):
     inherited = os.environ.get("TEST_SCRATCH_RUN")
     if inherited and os.path.isdir(inherited):
         tempfile.tempdir = None
+        if _maker(inherited) == str(os.getpid()):  # started again: the run's lock came along, inheritable for that one step
+            for fd in map(int, filter(None, os.environ.pop(LOCKS_ENV, "").split(","))):
+                with contextlib.suppress(OSError):
+                    os.set_inheritable(fd, False)  # a program left behind must not keep the finished run alive
+                    _held.append(fd)
         if slot and _maker(inherited) == str(os.getpid()):  # restarted under its name: still its own run
             _take_small(project)
         return Path(inherited)
@@ -246,10 +277,12 @@ def run_named(project, run=None):
         sys.stderr.flush()
         for fd in _held:
             os.set_inheritable(fd, True)  # the run's lock stays held across the restart
+        os.environ[LOCKS_ENV] = ",".join(map(str, _held))
         held = bool(_small)
         _drop_small()  # its lock would close at the restart and leave TEST_SLOT_HELD behind; start_run takes one again
         with contextlib.suppress(OSError):
             os.execv(named, [named, *sys.orig_argv[1:]])
+        os.environ.pop(LOCKS_ENV, None)
         for fd in _held:
             os.set_inheritable(fd, False)  # no restart: a program the run starts must not keep its lock
         if held:
@@ -297,6 +330,23 @@ def sweep(root):
         if gone != entry:
             os.rename(entry, gone)  # out of the way in one step, so a half-removed run is never taken for a live one
         shutil.rmtree(gone, ignore_errors=True)  # removes links themselves, never what they point at
+        if os.path.lexists(gone):  # a test left a folder it may not write to: ours all the same
+            _open_up(gone)
+            shutil.rmtree(gone, ignore_errors=True)
+            if os.path.lexists(gone):
+                print(f"testscratch: cannot remove the finished run {gone}; look at what holds it", file=sys.stderr, flush=True)
+
+
+def _open_up(folder):
+    """Give the owner their rights back on every folder of a finished run, following no link."""
+    with contextlib.suppress(OSError):
+        os.chmod(folder, 0o700)
+    for place, names, _ in os.walk(folder):
+        for name in names:
+            path = os.path.join(place, name)
+            if not os.path.islink(path):
+                with contextlib.suppress(OSError):
+                    os.chmod(path, 0o700)
 
 
 def _say(line):
@@ -336,9 +386,54 @@ def _who(info):
         return "another run"
 
 
+def small_runs():
+    """How many narrow runs this machine takes at once: SMALL_ALWAYS to SMALL_RUNS, by its cores and its memory."""
+    try:
+        gib = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
+    except (AttributeError, OSError, ValueError):
+        return SMALL_ALWAYS
+    return max(SMALL_ALWAYS, min(SMALL_RUNS, (os.cpu_count() or 1) // CORES_A_RUN, round(gib) // GIB_A_RUN))
+
+
+def _memory():
+    """(all of the machine's memory, what is in use and cannot simply be dropped, pages swapped out since boot), or None
+    where it cannot be read."""
+    try:
+        page = os.sysconf("SC_PAGE_SIZE")
+        physical = page * os.sysconf("SC_PHYS_PAGES")
+        if sys.platform == "darwin":
+            libc = ctypes.CDLL(None)
+            if not _host:
+                libc.mach_host_self.restype = ctypes.c_uint32
+                _host.append(libc.mach_host_self())
+            shape = struct.Struct("=4I9Q2I4Q4IQ")  # vm_statistics64 of mach/vm_statistics.h
+            raw, count = ctypes.create_string_buffer(shape.size), ctypes.c_uint32(shape.size // 4)
+            if libc.host_statistics64(ctypes.c_uint32(_host[0]), 4, raw, ctypes.byref(count)):  # 4: HOST_VM_INFO64
+                return None
+            stats = shape.unpack(raw.raw)
+            wired, purgeable, swapouts, compressor, internal = stats[3], stats[13], stats[18], stats[19], stats[22]
+            return physical, (internal - purgeable + wired + compressor) * page, swapouts
+        free = re.search(r"^MemAvailable:\s+(\d+) kB", Path("/proc/meminfo").read_text(), re.MULTILINE)
+        swapouts = re.search(r"^pswpout (\d+)", Path("/proc/vmstat").read_text(), re.MULTILINE)
+        return physical, physical - int(free[1]) * 1024, int(swapouts[1])
+    except (AttributeError, OSError, TypeError, ValueError):
+        return None
+
+
+def _room(before, now):
+    """How many places past SMALL_ALWAYS memory has room for: none when it cannot be read or a page went out to swap
+    between the two readings. Each counts for GIB_A_RUN, its own run's use included or not: runs that start together all
+    read the memory before any of them has used some, and only the places they hold tell one of the others."""
+    if not before or not now or now[2] != before[2]:
+        return 0
+    return max(0, int((now[0] * SMALL_MEMORY - now[1]) // (GIB_A_RUN * 2**30)))
+
+
 def _take_small(project, wait=3600, out=_say):
-    """Take one of the machine's SMALL_RUNS slots; True when this call took it. Takes none where there is no lock
-    (Windows), this process has one, or the run is inside one that holds a slot."""
+    """Take one of the machine's small_runs() slots; True when this call took it. Takes none where there is no lock
+    (Windows), this process has one, or the run is inside one that holds a slot. The places past SMALL_ALWAYS open only
+    while memory has room for that many (_room), and are taken first, highest number first: an older copy of this file
+    knows only the first two."""
     me = str(os.getpid())
     if fcntl is None or _small or os.environ.get("TEST_GATE_HELD") or os.environ.get("TEST_SLOT_HELD", me) != me:
         return False
@@ -347,14 +442,21 @@ def _take_small(project, wait=3600, out=_say):
     try:
         try:
             folder.mkdir(parents=True, exist_ok=True)
-            for n in range(1, SMALL_RUNS + 1):  # not inherited by programs we start, as the gate's
+            for n in range(small_runs(), 0, -1):  # not inherited by programs we start, as the gate's
                 free.append((folder / f"small-{n}.info", os.open(folder / f"small-{n}.lock", os.O_RDWR | os.O_CREAT, 0o600)))
         except OSError as error:  # a sandbox, say: a run is not stopped by the lack of a slot
             out(f"test slots: cannot use {folder} ({error.strerror}); going on without one")
             return False
-        started, told = time.monotonic(), False
+        started, told, before = time.monotonic(), False, None
+        further = free[:-SMALL_ALWAYS]
+        if further:
+            before = _memory()
+            time.sleep(0.25)  # two readings apart: whether pages go out to swap now
         while True:
-            for info, fd in free:
+            now = _memory() if further else None
+            places = further[:_room(before, now)] + free[len(further):]
+            before = now
+            for info, fd in places:
                 try:
                     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
@@ -369,11 +471,12 @@ def _take_small(project, wait=3600, out=_say):
                 return True
             if not told and _holder_is_above(folder):
                 return False
-            holders = "; ".join(_who(info) for info, _ in free)
+            holders = "; ".join(_who(info) for info, _ in reversed(places))
             if time.monotonic() - started > wait:
-                raise SystemExit(f"test slots: waited {wait}s for {holders}; not running")
+                _busy(f"test slots: waited {wait}s for {holders}; not running")
             if not told:
-                out(f"test slots: all {SMALL_RUNS} small-run slots are taken; waiting for {holders}")
+                shut = f" ({len(free) - len(places)} more only while memory has room)" if len(places) < len(free) else ""
+                out(f"test slots: all {len(places)} small-run slots are taken{shut}; waiting for {holders}")
                 told = True
             time.sleep(0.5)
     finally:
@@ -573,7 +676,7 @@ def gate(project, wait=3600, path=None, out=print):
             except BlockingIOError:
                 holder = info.read_text().strip() if info.exists() else "another run"
                 if time.monotonic() - started > wait:
-                    raise SystemExit(f"test gate: waited {wait}s for {holder}; not running")
+                    _busy(f"test gate: waited {wait}s for {holder}; not running")
                 if not told:
                     out(f"test gate: waiting for {holder}")
                     told = True
@@ -680,6 +783,7 @@ if __name__ == "__main__":  # python testscratch.py <project> -- <command ...>: 
         code = subprocess.run(sys.argv[3:]).returncode
         if code:
             mark_failed(folder)
-        if disk is not None:
-            print(f"disk written during run: {(disk_written() - disk) / 1e9:.1f} GB (whole machine)")
+        after = disk_written()
+        if disk is not None and after is not None:
+            print(f"disk written during run: {(after - disk) / 1e9:.1f} GB (whole machine)")
     sys.exit(code)
